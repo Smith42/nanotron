@@ -178,3 +178,14 @@ def test_clip_grad_norm_tied_non_owner_rank_fp32_accumulator_cuda(monkeypatch, w
     expected_coef = torch.clamp(1.0 / (total_norm + 1e-6), max=1.0)
     for name, before in orig.items():
         assert torch.equal(acc.get_grad_buffer(name), before * expected_coef)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("use_accumulator", [False, True])
+def test_clip_grad_norm_empty_parameters_inf_norm_cuda(monkeypatch, use_accumulator):
+    _patch_dist(monkeypatch)
+    acc = FP32GradientAccumulator([]) if use_accumulator else None
+    total_norm = clip_grad_norm(
+        mp_pg=None, named_parameters=[], max_norm=1.0, grad_accumulator=acc, norm_type=math.inf
+    )
+    assert torch.equal(total_norm, torch.tensor(0.0, device="cuda"))
