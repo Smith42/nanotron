@@ -126,13 +126,14 @@ def test_backward_sync_zero_offsets_and_ddp_hook_bit_exact():
 
 def test_foreach_add_fp32_chunking_edge_cases_and_kernel_fusion():
     torch.manual_seed(3)
-    # Chunk boundary, single tensor > max_chunk_elems, empty tensor, non-contiguous grad, and mixed fp32.
+    # Multi-tensor chunks, single tensor > max_chunk_elems, empty tensor, non-contiguous 2D & strided 1D, and mixed fp32.
     dsts = [
         torch.randn(4, 4, device="cuda", dtype=torch.float32),
-        torch.randn(5, 4, device="cuda", dtype=torch.float32),
-        torch.randn(8, 8, device="cuda", dtype=torch.float32),  # 64 > max_chunk_elems=32
+        torch.randn(5, 4, device="cuda", dtype=torch.float32),  # chunk 1: 16 + 20 = 36 <= 40
+        torch.randn(8, 8, device="cuda", dtype=torch.float32),  # chunk 2: 64 > max_chunk_elems=40
         torch.empty(0, device="cuda", dtype=torch.float32),
         torch.randn(3, 5, device="cuda", dtype=torch.float32),
+        torch.randn(10, device="cuda", dtype=torch.float32),  # chunk 3: 15 + 10 = 25 <= 40 (both non-contiguous)
         torch.randn(4, 4, device="cuda", dtype=torch.float32),
     ]
     srcs = [
@@ -140,22 +141,28 @@ def test_foreach_add_fp32_chunking_edge_cases_and_kernel_fusion():
         torch.randn(5, 4, device="cuda", dtype=torch.bfloat16),
         torch.randn(8, 8, device="cuda", dtype=torch.bfloat16),
         torch.empty(0, device="cuda", dtype=torch.bfloat16),
-        torch.randn(5, 3, device="cuda", dtype=torch.bfloat16).t(),  # non-contiguous
+        torch.randn(5, 3, device="cuda", dtype=torch.bfloat16).t(),  # non-contiguous 2D
+        torch.randn(20, device="cuda", dtype=torch.bfloat16)[::2],  # strided non-contiguous 1D
         torch.randn(4, 4, device="cuda", dtype=torch.float32),
     ]
     refs = [d.clone().add_(s) for d, s in zip(dsts, srcs)]
-    _foreach_add_fp32_(dsts, srcs, max_chunk_elems=32)
+    _foreach_add_fp32_(dsts, srcs, max_chunk_elems=40)
     for d, r in zip(dsts, refs):
         assert torch.equal(d, r)
 
-    # Verify multi-tensor CUDA fusion (far fewer kernels than the 16 bf16 tensors).
+    # Verify multi-tensor CUDA fusion and exactness (including a strided 1D grad in the chunk).
     n = 16
-    fp32s = [torch.zeros(16, 16, device="cuda", dtype=torch.float32) for _ in range(n)]
+    fp32s = [torch.randn(16, 16, device="cuda", dtype=torch.float32) for _ in range(n)]
     bf16s = [torch.randn(16, 16, device="cuda", dtype=torch.bfloat16) for _ in range(n)]
+    fp32s.append(torch.randn(16, device="cuda", dtype=torch.float32))
+    bf16s.append(torch.randn(32, device="cuda", dtype=torch.bfloat16)[::2])
+    expected = [d.clone().add_(s).add_(s) for d, s in zip(fp32s, bf16s)]
     _foreach_add_fp32_(fp32s, bf16s)
     torch.cuda.synchronize()
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         _foreach_add_fp32_(fp32s, bf16s)
         torch.cuda.synchronize()
+    for d, r in zip(fp32s, expected):
+        assert torch.equal(d, r)
     cuda_kernels = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
-    assert len(cuda_kernels) <= 4, f"Expected fused kernels, got {len(cuda_kernels)} launches"
+    assert len(cuda_kernels) <= 5, f"Expected fused kernels, got {len(cuda_kernels)} launches"

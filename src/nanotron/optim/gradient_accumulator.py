@@ -49,9 +49,8 @@ def _foreach_add_fp32_(
             if j - i == 1:
                 dsts[i].add_(srcs[i])
             else:
-                scratch = torch.empty(total, dtype=torch.float32, device=dsts[i].device)
-                views = torch.split(scratch, sizes)
-                flat_srcs = [s if s.ndim == 1 and s.is_contiguous() else s.reshape(-1) for s in srcs[i:j]]
+                views = torch.empty(total, dtype=torch.float32, device=dsts[i].device).split(sizes)
+                flat_srcs = [s if s.ndim == 1 and s.is_contiguous() else s.contiguous().view(-1) for s in srcs[i:j]]
                 flat_dsts = [d if d.ndim == 1 else d.view(-1) for d in dsts[i:j]]
                 torch._foreach_copy_(views, flat_srcs)
                 torch._foreach_add_(flat_dsts, views)
@@ -386,8 +385,7 @@ def get_fp32_accum_hook(
         # Add new incoming gradient
         # with torch.cuda.stream(s):
         fp32_grads = [accumulator.get_grad_buffer(param_id_to_name[id(p)]).view(-1) for p in bucket.parameters()]
-        if fp32_grads:
-            _foreach_add_fp32_(fp32_grads, [g.reshape(-1) for g in bucket.gradients()])
+        _foreach_add_fp32_(fp32_grads, [g.reshape(-1) for g in bucket.gradients()])
 
         # sync across dp
         if dp_cp_pg.size() == 1:
