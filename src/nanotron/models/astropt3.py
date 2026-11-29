@@ -225,7 +225,7 @@ class AstroPT3Embedding(nn.Module):
         # ADR 0008: scalar modalities never flow — raw normalized value is
         # both the embedded input and the GMM target (mirrors the HF side)
         self.scalar_names = {name for name in config.modality_names() if config.modality(name)["family"] == "scalar"}
-        from astropt3.flows import JetFormerFlow, fixed_modality_span_length
+        from astropt3.flows import JetFormerFlow
 
         self.flows = nn.ModuleDict()
         for name in config.modality_names():
@@ -241,8 +241,7 @@ class AstroPT3Embedding(nn.Module):
                 pos_type=modality.get("pos_type", "index"),
                 max_positions=modality.get("max_positions", 1024),
                 pos_input_size=modality.get("pos_input_size", 1),
-                fixed_span_length=fixed_modality_span_length(modality),
-                checkpoint_couplings=config.jetformer_flow_checkpoint,
+                checkpoint_couplings=bool(parallel_config and parallel_config.recompute_layer),
             )
         self.pre_flow_noise_max = {name: config.modality(name).get("pre_flow_noise_max", 0.0) for name in self.flows}
         self.jetformer_noise_max = config.jetformer_noise_max
@@ -290,16 +289,12 @@ class AstroPT3Embedding(nn.Module):
             values = modality_values[name]
             if name not in self.scalar_names:
                 values = self._add_noise(values, self.pre_flow_noise_max[name] * pre_flow_scale)
-                flow = self.flows[name]
-                object_ids = (
-                    None
-                    if flow.fixed_span_length is not None
-                    else flow_object_ids(position_ids, modality_masks[name])
-                )
-                z, logdet = flow(
+                z, logdet = self.flows[name](
                     values.to(input_embeds.dtype),
                     modality_positions[name],
-                    object_ids,
+                    flow_object_ids(position_ids, modality_masks[name])
+                    if values.shape[0]
+                    else position_ids.new_empty((0,)),
                 )
                 extras[f"{name}_z"] = z
                 extras[f"{name}_logdet"] = logdet

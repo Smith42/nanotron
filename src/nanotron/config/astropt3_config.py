@@ -32,7 +32,6 @@ class AstroPT3Config(Qwen2Config):
     jetformer_flow_hidden: int = 128
     jetformer_flow_depth: int = 4
     jetformer_flow_heads: int = 8
-    jetformer_flow_checkpoint: bool = True
     jetformer_gmm_k: int = 4
     jetformer_noise_max: float = 0.1
     jetformer_noise_min: float = 0.0
@@ -66,8 +65,6 @@ class AstroPT3Config(Qwen2Config):
             value = getattr(self, field)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{field} must be a positive integer")
-        if type(self.jetformer_flow_checkpoint) is not bool:
-            raise ValueError("jetformer_flow_checkpoint must be a bool")
         if self.jetformer_flow_hidden % self.jetformer_flow_heads:
             raise ValueError("jetformer_flow_hidden must be divisible by jetformer_flow_heads")
         self.modalities = complete_modalities(self.modalities)
