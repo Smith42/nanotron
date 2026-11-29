@@ -93,6 +93,7 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
 
         # Precompute per-rank non-empty flat views once so _all_gather_params avoids O(N_params * DP) work per step.
         self._all_gather_rank_views: List[List[torch.Tensor]] = []
+        self._all_gather_rank_sizes: List[List[int]] = []
         self._all_gather_rank_numels: List[int] = []
         if self.dp_pg.size() > 1:
             all_named_tensors = [
@@ -115,7 +116,8 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
                 ]
                 if any(rank_views):
                     self._all_gather_rank_views = rank_views
-                    self._all_gather_rank_numels = [sum(t.numel() for t in views) for views in rank_views]
+                    self._all_gather_rank_sizes = [[t.numel() for t in views] for views in rank_views]
+                    self._all_gather_rank_numels = [sum(sizes) for sizes in self._all_gather_rank_sizes]
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
@@ -259,9 +261,11 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
         output_buffers = [torch.empty(n, dtype=dtype, device=device) for n in self._all_gather_rank_numels]
         dist.all_gather(output_buffers, input_buffer, group=self.dp_pg)
 
-        for dp_rank, (views, buf) in enumerate(zip(self._all_gather_rank_views, output_buffers)):
+        for dp_rank, (views, sizes, buf) in enumerate(
+            zip(self._all_gather_rank_views, self._all_gather_rank_sizes, output_buffers)
+        ):
             if dp_rank != current_dp_rank and views:
-                torch._foreach_copy_(views, torch._utils._unflatten_dense_tensors(buf, views))
+                torch._foreach_copy_(views, buf.split(sizes))
 
 
 # Helpers
