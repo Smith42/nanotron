@@ -241,6 +241,7 @@ class AstroPT3Embedding(nn.Module):
                 pos_type=modality.get("pos_type", "index"),
                 max_positions=modality.get("max_positions", 1024),
                 pos_input_size=modality.get("pos_input_size", 1),
+                checkpoint_couplings=bool(parallel_config and parallel_config.recompute_layer),
             )
         self.pre_flow_noise_max = {name: config.modality(name).get("pre_flow_noise_max", 0.0) for name in self.flows}
         self.jetformer_noise_max = config.jetformer_noise_max
@@ -291,7 +292,9 @@ class AstroPT3Embedding(nn.Module):
                 z, logdet = self.flows[name](
                     values.to(input_embeds.dtype),
                     modality_positions[name],
-                    flow_object_ids(position_ids, modality_masks[name]),
+                    flow_object_ids(position_ids, modality_masks[name])
+                    if values.shape[0]
+                    else position_ids.new_empty((0,)),
                 )
                 extras[f"{name}_z"] = z
                 extras[f"{name}_logdet"] = logdet
