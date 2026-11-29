@@ -63,6 +63,7 @@ def test_zero_all_gather_local_skip_and_guards(monkeypatch):
 
     def fake_all_gather(output_tensor, input_tensor, group=None):
         assert input_tensor.shape == (2,) and output_tensor.shape == (6,)
+        assert input_tensor.data_ptr() == output_tensor.data_ptr()
         assert torch.equal(input_tensor, torch.tensor([1.5, 3.0], dtype=torch.bfloat16))
         output_tensor.copy_(torch.tensor([99.0, 99.0, 4.5, 77.0, 88.0, 88.0], dtype=torch.bfloat16))
 

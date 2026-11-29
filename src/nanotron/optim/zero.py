@@ -249,20 +249,19 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
         max_numel = max(numel for _, _, numel in self._all_gather_ranks)
 
         local_views, _, local_numel = self._all_gather_ranks[current_dp_rank]
-        input_buffer = first.new_empty(max_numel)
+        output_buffer = first.new_empty(dp_size * max_numel)
+        rank_buffers = output_buffer.view(dp_size, max_numel)
+        input_buffer = rank_buffers[current_dp_rank]
         if local_views:
             torch.cat(local_views, out=input_buffer[:local_numel])
         if local_numel < max_numel:
             input_buffer[local_numel:].zero_()
 
-        output_buffer = first.new_empty(dp_size * max_numel)
         dist.all_gather_into_tensor(output_buffer, input_buffer, group=self.dp_pg)
 
-        for dp_rank, ((views, sizes, numel), buf) in enumerate(
-            zip(self._all_gather_ranks, output_buffer.view(dp_size, max_numel))
-        ):
+        for dp_rank, ((views, sizes, numel), buf) in enumerate(zip(self._all_gather_ranks, rank_buffers)):
             if dp_rank != current_dp_rank and views:
-                torch._foreach_copy_(views, buf[:numel].split(sizes))
+                torch.split_with_sizes_copy(buf[:numel], sizes, out=views)
 
 
 # Helpers
