@@ -91,9 +91,31 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
         optimizer = optimizer_builder(param_groups_in_rank)
         super().__init__(optimizer=optimizer, id_to_name=optimizer.id_to_name)
 
-        self._all_gather_output_tensor_lists: Optional[List[List[torch.Tensor]]] = None
-        self._all_gather_input_tensor_list: Optional[List[torch.Tensor]] = None
-        self._init_all_gather_views()
+        # Precompute per-rank non-empty flat views once so _all_gather_params avoids O(N_params * DP) work per step.
+        self._all_gather_rank_views: List[List[torch.Tensor]] = []
+        self._all_gather_rank_numels: List[int] = []
+        if self.dp_pg.size() > 1:
+            all_named_tensors = [
+                (name, param.detach().view(-1))
+                for group in self.zero_named_param_groups
+                for name, param in group["named_params"]
+            ]
+            if all_named_tensors:
+                device, dtype = all_named_tensors[0][1].device, all_named_tensors[0][1].dtype
+                for _, tensor in all_named_tensors:
+                    assert tensor.device == device
+                    assert tensor.dtype == dtype
+                rank_views = [
+                    [
+                        tensor[slice(*self.param_name_to_dp_rank_offsets[name][dp_rank])]
+                        for name, tensor in all_named_tensors
+                        if dp_rank in self.param_name_to_dp_rank_offsets[name]
+                    ]
+                    for dp_rank in range(self.dp_pg.size())
+                ]
+                if any(rank_views):
+                    self._all_gather_rank_views = rank_views
+                    self._all_gather_rank_numels = [sum(t.numel() for t in views) for views in rank_views]
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
@@ -218,43 +240,28 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
 
         return param_name_to_dp_rank_offsets
 
-    @torch.no_grad()
-    def _init_all_gather_views(self):
-        """Cache per-rank flat parameter views once instead of slicing every step."""
-        all_named_tensors_to_gather = [
-            (name, param.detach().view(-1))
-            for named_param_groups in self.zero_named_param_groups
-            for name, param in named_param_groups["named_params"]
-        ]
-        if len(all_named_tensors_to_gather) == 0 or self.dp_pg.size() == 1:
-            return
-
-        current_dp_rank = dist.get_rank(self.dp_pg)
-        dp_size = self.dp_pg.size()
-        self._all_gather_output_tensor_lists = [
-            [
-                tensor[slice(*self.param_name_to_dp_rank_offsets[name][dp_rank])]
-                if dp_rank in self.param_name_to_dp_rank_offsets[name]
-                else torch.empty(0, dtype=tensor.dtype, device=tensor.device)
-                for dp_rank in range(dp_size)
-            ]
-            for name, tensor in all_named_tensors_to_gather
-        ]
-        self._all_gather_input_tensor_list = [
-            output_views[current_dp_rank] for output_views in self._all_gather_output_tensor_lists
-        ]
-
     @torch.profiler.record_function("all_gather_params")
     def _all_gather_params(self):
         """All gather updated params"""
-        if self._all_gather_output_tensor_lists is None or self._all_gather_input_tensor_list is None:
+        if not self._all_gather_rank_views:
             return
 
-        dist.all_gather_coalesced(
-            output_tensor_lists=self._all_gather_output_tensor_lists,
-            input_tensor_list=self._all_gather_input_tensor_list,
-            group=self.dp_pg,
+        current_dp_rank = dist.get_rank(self.dp_pg)
+        first = next(views[0] for views in self._all_gather_rank_views if views)
+        dtype, device = first.dtype, first.device
+
+        local_views = self._all_gather_rank_views[current_dp_rank]
+        input_buffer = (
+            torch._utils._flatten_dense_tensors(local_views)
+            if local_views
+            else torch.empty(0, dtype=dtype, device=device)
         )
+        output_buffers = [torch.empty(n, dtype=dtype, device=device) for n in self._all_gather_rank_numels]
+        dist.all_gather(output_buffers, input_buffer, group=self.dp_pg)
+
+        for dp_rank, (views, buf) in enumerate(zip(self._all_gather_rank_views, output_buffers)):
+            if dp_rank != current_dp_rank and views:
+                torch._foreach_copy_(views, torch._utils._unflatten_dense_tensors(buf, views))
 
 
 # Helpers

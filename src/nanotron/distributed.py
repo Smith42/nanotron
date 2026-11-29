@@ -114,9 +114,7 @@ def reduce_scatter_coalesced(
             assert device == input_tensor.device
             assert dtype == input_tensor.dtype
 
-    output_tensor_buffer = torch.empty(
-        sum(t.numel() for t in output_tensor_list), dtype=dtype, device=device
-    )
+    output_tensor_buffer = torch._utils._flatten_dense_tensors(output_tensor_list)
     input_tensor_buffer_list = [
         torch._utils._flatten_dense_tensors(
             [input_tensor_list[group_rank] for input_tensor_list in input_tensor_lists]
@@ -127,10 +125,10 @@ def reduce_scatter_coalesced(
     work = dist.reduce_scatter(output_tensor_buffer, input_tensor_buffer_list, op=op, group=group, async_op=async_op)
 
     def update_output():
-        torch._foreach_copy_(
-            output_tensor_list,
-            torch._utils._unflatten_dense_tensors(output_tensor_buffer, output_tensor_list),
-        )
+        for original_buffer, reduced_buffer in zip(
+            output_tensor_list, torch._utils._unflatten_dense_tensors(output_tensor_buffer, output_tensor_list)
+        ):
+            original_buffer.copy_(reduced_buffer)
 
     if async_op is True:
         return work.get_future().then(lambda fut: update_output())
@@ -204,18 +202,18 @@ def all_gather_coalesced(  # pylint: disable=function-redefined
 
     input_tensor_buffer = torch._utils._flatten_dense_tensors(input_tensor_list)
     output_tensor_buffer_list = [
-        torch.empty(sum(t.numel() for t in output_tensor_list), dtype=dtype, device=device)
-        for output_tensor_list in output_tensor_lists
+        torch._utils._flatten_dense_tensors(output_tensor_list) for output_tensor_list in output_tensor_lists
     ]
 
     work = dist.all_gather(output_tensor_buffer_list, input_tensor_buffer, group=group, async_op=async_op)
 
     def update_output():
         for original_buffer_list, gathered_buffer_tensor in zip(output_tensor_lists, output_tensor_buffer_list):
-            torch._foreach_copy_(
+            for original_buffer, gathered_buffer in zip(
                 original_buffer_list,
                 torch._utils._unflatten_dense_tensors(gathered_buffer_tensor, original_buffer_list),
-            )
+            ):
+                original_buffer.copy_(gathered_buffer)
 
     if async_op is True:
         return work.get_future().then(lambda fut: update_output())
