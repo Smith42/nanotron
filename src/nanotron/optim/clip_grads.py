@@ -1,13 +1,26 @@
-from typing import Iterable, Optional, Tuple
+from collections import defaultdict
+from typing import Iterable, List, Optional, Tuple
 
 import torch
 
 import nanotron.distributed as dist
 from nanotron import logging
-from nanotron.optim.gradient_accumulator import GradientAccumulator
+from nanotron.optim.gradient_accumulator import FP32GradientAccumulator, GradientAccumulator
 from nanotron.parallel.parameters import NanotronParameter
 
 logger = logging.get_logger(__name__)
+
+
+def _per_tensor_norms(grads: List[torch.Tensor], norm_type: float) -> List[torch.Tensor]:
+    if norm_type not in (1.0, 2.0, torch.inf):
+        return [torch.linalg.vector_norm(g.detach(), ord=norm_type, dtype=torch.float) for g in grads]
+    grouped: dict[Tuple[torch.device, torch.dtype], List[torch.Tensor]] = defaultdict(list)
+    for g in grads:
+        grouped[(g.device, g.dtype)].append(g.detach())
+    norms: List[torch.Tensor] = []
+    for group_grads in grouped.values():
+        norms.extend(torch._foreach_norm(group_grads, ord=norm_type, dtype=torch.float))
+    return norms
 
 
 @torch.profiler.record_function("clip_grad_norm")
@@ -53,9 +66,7 @@ def clip_grad_norm(
     # Calculate gradient norm
     if norm_type == torch.inf:
         if len(grads) > 0:
-            total_norm = torch.max(
-                torch.stack([torch.linalg.vector_norm(g.detach(), ord=torch.inf, dtype=torch.float) for g in grads])
-            )
+            total_norm = torch.max(torch.stack(_per_tensor_norms(grads, torch.inf)))
         else:
             total_norm = torch.zeros([], dtype=torch.float, device=torch.device("cuda"))
         dist.all_reduce(total_norm, group=mp_pg, op=dist.ReduceOp.MAX)
@@ -64,7 +75,7 @@ def clip_grad_norm(
         if len(grads) > 0:
             # TODO @nouamanetazi: Check if we should calculate norm per parameter (remove .pow(norm_type)
             total_norm = torch.linalg.vector_norm(
-                torch.stack([torch.linalg.vector_norm(g.detach(), ord=norm_type, dtype=torch.float) for g in grads]),
+                torch.stack(_per_tensor_norms(grads, norm_type)),
                 ord=norm_type,
                 dtype=torch.float,
             ).pow(norm_type)
@@ -80,18 +91,20 @@ def clip_grad_norm(
     # when the gradients do not reside in CPU memory.
     clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
 
-    devices = {
-        param.grad.device if grad_accumulator is None else grad_accumulator.get_grad_buffer(name).device
-        for name, param in named_parameters
-    }
-    device_to_clip_coef_clamped = {device: clip_coef_clamped.to(device) for device in devices}
-
-    for name, param in named_parameters:
-        if grad_accumulator is None:
-            param.grad.detach().mul_(device_to_clip_coef_clamped[param.grad.device])
-        else:
-            grad_accumulator.get_grad_buffer(name).detach().mul_(
-                device_to_clip_coef_clamped[grad_accumulator.get_grad_buffer(name).device]
-            )
+    if (
+        isinstance(grad_accumulator, FP32GradientAccumulator)
+        and len(named_parameters) == len(grad_accumulator.fp32_grad_buffers)
+        and len({name for name, _ in named_parameters}) == len(named_parameters)
+        and all(name in grad_accumulator.fp32_grad_buffers for name, _ in named_parameters)
+    ):
+        buf = grad_accumulator._contiguous_fp32_grad_buffer
+        buf.mul_(clip_coef_clamped.to(buf.device))
+    elif len(named_parameters) > 0:
+        grouped_scale: dict[Tuple[torch.device, torch.dtype], List[torch.Tensor]] = defaultdict(list)
+        for name, param in named_parameters:
+            grad = param.grad.detach() if grad_accumulator is None else grad_accumulator.get_grad_buffer(name).detach()
+            grouped_scale[(grad.device, grad.dtype)].append(grad)
+        for (device, _), group_grads in grouped_scale.items():
+            torch._foreach_mul_(group_grads, clip_coef_clamped.to(device))
 
     return total_norm
