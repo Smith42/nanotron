@@ -48,7 +48,7 @@ def test_clip_grad_norm_matches_torch_reference_cpu(monkeypatch, norm_type, dtyp
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("norm_type", [1.0, 2.0, math.inf])
+@pytest.mark.parametrize("norm_type", [1.0, 2.0, math.inf, 3.0])
 def test_clip_grad_norm_fp32_accumulator_flat_and_subset_cuda(monkeypatch, norm_type):
     _patch_single_rank(monkeypatch)
     torch.manual_seed(1)
@@ -65,6 +65,15 @@ def test_clip_grad_norm_fp32_accumulator_flat_and_subset_cuda(monkeypatch, norm_
         orig_grads.append(buf.clone())
 
     # Full parameter set exercises the single contiguous-buffer mul_ fast path.
+    orig_foreach_mul = torch._foreach_mul_
+    foreach_mul_calls = 0
+
+    def _counting_foreach_mul(*args, **kwargs):
+        nonlocal foreach_mul_calls
+        foreach_mul_calls += 1
+        return orig_foreach_mul(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_foreach_mul_", _counting_foreach_mul)
     total_norm = clip_grad_norm(
         mp_pg=None,
         named_parameters=named,
@@ -72,6 +81,7 @@ def test_clip_grad_norm_fp32_accumulator_flat_and_subset_cuda(monkeypatch, norm_
         grad_accumulator=acc,
         norm_type=norm_type,
     )
+    assert foreach_mul_calls == 0
     ref_params = [torch.nn.Parameter(torch.empty_like(g)) for g in orig_grads]
     for rp, g in zip(ref_params, orig_grads):
         rp.grad = g.clone()
@@ -83,6 +93,7 @@ def test_clip_grad_norm_fp32_accumulator_flat_and_subset_cuda(monkeypatch, norm_
         assert torch.equal(acc.get_grad_buffer(name), orig * expected_coef)
 
     # Subset parameter list exercises the _foreach_mul_ fallback and leaves p2 untouched.
+    foreach_mul_calls = 0
     p2_before = acc.get_grad_buffer("p2").clone()
     p0_before = acc.get_grad_buffer("p0").clone()
     p1_before = acc.get_grad_buffer("p1").clone()
@@ -93,6 +104,7 @@ def test_clip_grad_norm_fp32_accumulator_flat_and_subset_cuda(monkeypatch, norm_
         grad_accumulator=acc,
         norm_type=norm_type,
     )
+    assert foreach_mul_calls == 1
     sub_coef = torch.clamp(0.25 / (sub_norm + 1e-6), max=1.0)
     assert torch.equal(acc.get_grad_buffer("p0"), p0_before * sub_coef)
     assert torch.equal(acc.get_grad_buffer("p1"), p1_before * sub_coef)
@@ -120,3 +132,52 @@ def test_clip_grad_norm_mixed_dtypes_without_accumulator(monkeypatch):
     coef = torch.clamp(1.0 / (total_norm + 1e-6), max=1.0)
     assert torch.equal(p_bf16.grad, g_bf16_orig.mul(coef))
     assert torch.equal(p_fp32.grad, g_fp32_orig.mul(coef))
+
+
+def test_clip_grad_norm_tied_non_owner_rank_cpu(monkeypatch):
+    monkeypatch.setattr(nt_dist, "get_rank", lambda group=None: 1)
+    monkeypatch.setattr(nt_dist, "all_reduce", lambda tensor, group=None, op=None: None)
+    p_local = NanotronParameter(torch.randn(4, 4))
+    p_tied = NanotronParameter(torch.randn(4, 4))
+    p_tied.mark_as_tied(name="p_tied", global_ranks=(0, 1), reduce_op=None, root_module=torch.nn.Module())
+    p_local.grad = torch.full((4, 4), 3.0)
+    p_tied.grad = torch.full((4, 4), 5.0)
+    g_local_orig = p_local.grad.clone()
+    g_tied_orig = p_tied.grad.clone()
+
+    total_norm = clip_grad_norm(
+        mp_pg=None,
+        named_parameters=[("p_local", p_local), ("p_tied", p_tied)],
+        max_norm=1.0,
+        grad_accumulator=None,
+        norm_type=2.0,
+    )
+    expected_norm = torch.linalg.vector_norm(g_local_orig, ord=2.0, dtype=torch.float)
+    coef = torch.clamp(1.0 / (expected_norm + 1e-6), max=1.0)
+    assert torch.equal(total_norm, expected_norm)
+    assert torch.equal(p_local.grad, g_local_orig * coef)
+    assert torch.equal(p_tied.grad, g_tied_orig * coef)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_clip_grad_norm_tied_only_non_owner_rank_cuda(monkeypatch):
+    monkeypatch.setattr(nt_dist, "get_rank", lambda group=None: 1)
+    monkeypatch.setattr(nt_dist, "all_reduce", lambda tensor, group=None, op=None: tensor.fill_(16.0))
+    p_tied = NanotronParameter(torch.randn(4, 4, device="cuda", dtype=torch.bfloat16))
+    p_tied.mark_as_tied(name="p_tied", global_ranks=(0, 1), reduce_op=None, root_module=torch.nn.Module())
+    named = [("p_tied", p_tied)]
+    acc = FP32GradientAccumulator(named)
+    buf = acc.get_grad_buffer("p_tied")
+    buf.fill_(2.0)
+    orig = buf.clone()
+
+    total_norm = clip_grad_norm(
+        mp_pg=None,
+        named_parameters=named,
+        max_norm=1.0,
+        grad_accumulator=acc,
+        norm_type=2.0,
+    )
+    assert torch.equal(total_norm, torch.tensor(4.0, device="cuda"))
+    expected_coef = torch.clamp(1.0 / (total_norm + 1e-6), max=1.0)
+    assert torch.equal(acc.get_grad_buffer("p_tied"), orig * expected_coef)
