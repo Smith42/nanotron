@@ -40,35 +40,40 @@ def clip_grad_norm(
     for _, p in named_parameters:
         assert p.requires_grad, "clip_grad_norm_ only supports Tensors that require grad"
 
-    if grad_accumulator is None:
-        grads = [
-            p.grad for _, p in named_parameters if not p.is_tied or world_rank == p.get_tied_info().global_ranks[0]
-        ]
+    flat_fp32_buf = (
+        grad_accumulator._contiguous_fp32_grad_buffer
+        if isinstance(grad_accumulator, FP32GradientAccumulator)
+        and len(named_parameters) == len(grad_accumulator.fp32_grad_buffers)
+        and {name for name, _ in named_parameters} == grad_accumulator.fp32_grad_buffers.keys()
+        else None
+    )
+
+    # Calculate gradient norm
+    if (
+        flat_fp32_buf is not None
+        and flat_fp32_buf.numel() > 0
+        and all(not p.is_tied or world_rank == p.get_tied_info().global_ranks[0] for _, p in named_parameters)
+    ):
+        total_norm = torch.linalg.vector_norm(flat_fp32_buf, ord=norm_type, dtype=torch.float)
     else:
-        # In case of FP32 Grad Accum, We need to clip all fp32 grads
+        # In case of FP32 Grad Accum, we need to clip all fp32 grads
         grads = [
-            grad_accumulator.get_grad_buffer(name)
+            p.grad if grad_accumulator is None else grad_accumulator.get_grad_buffer(name)
             for name, p in named_parameters
             if not p.is_tied or world_rank == p.get_tied_info().global_ranks[0]
         ]
-
-    # Calculate gradient norm
-    if len(grads) > 0:
-        norms = []
-        for ([group_grads], _) in _group_tensors_by_device_and_dtype([grads]).values():
-            norms.extend(torch._foreach_norm(group_grads, ord=norm_type, dtype=torch.float))
-        stacked_norms = torch.stack(norms)
-        if norm_type == torch.inf:
-            total_norm = torch.max(stacked_norms)
+        if grads:
+            norms = []
+            for ([group_grads], _) in _group_tensors_by_device_and_dtype([grads]).values():
+                norms.extend(torch._foreach_norm(group_grads, ord=norm_type, dtype=torch.float))
+            total_norm = torch.linalg.vector_norm(torch.stack(norms), ord=norm_type, dtype=torch.float)
         else:
-            # TODO @nouamanetazi: Check if we should calculate norm per parameter (remove .pow(norm_type)
-            total_norm = torch.linalg.vector_norm(stacked_norms, ord=norm_type, dtype=torch.float).pow(norm_type)
-    else:
-        total_norm = torch.zeros([], dtype=torch.float, device=torch.device("cuda"))
+            total_norm = torch.zeros([], dtype=torch.float, device=torch.device("cuda"))
 
     if norm_type == torch.inf:
         dist.all_reduce(total_norm, group=mp_pg, op=dist.ReduceOp.MAX)
     else:
+        total_norm.pow_(norm_type)
         dist.all_reduce(total_norm, group=mp_pg, op=dist.ReduceOp.SUM)
         total_norm.pow_(1.0 / norm_type)
 
@@ -79,19 +84,16 @@ def clip_grad_norm(
     # when the gradients do not reside in CPU memory.
     clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
 
-    if (
-        isinstance(grad_accumulator, FP32GradientAccumulator)
-        and len(named_parameters) == len(grad_accumulator.fp32_grad_buffers)
-        and {name for name, _ in named_parameters} == grad_accumulator.fp32_grad_buffers.keys()
-    ):
-        buf = grad_accumulator._contiguous_fp32_grad_buffer
-        buf.mul_(clip_coef_clamped.to(buf.device))
-    elif len(named_parameters) > 0:
+    if flat_fp32_buf is not None:
+        flat_fp32_buf.mul_(clip_coef_clamped.to(flat_fp32_buf.device))
+    elif named_parameters:
         scale_grads = [
             p.grad if grad_accumulator is None else grad_accumulator.get_grad_buffer(name)
             for name, p in named_parameters
         ]
-        for (device, _), ([group_grads], _) in _group_tensors_by_device_and_dtype([scale_grads]).items():
-            torch._foreach_mul_(group_grads, clip_coef_clamped.to(device))
+        for (device, dtype), ([group_grads], _) in _group_tensors_by_device_and_dtype([scale_grads]).items():
+            # CUDA _foreach_mul_ requires matching scalar dtype for the fused kernel (bit-identical to CUDA mul_)
+            coef = clip_coef_clamped.to(device=device, dtype=dtype if device.type == "cuda" else None)
+            torch._foreach_mul_(group_grads, coef)
 
     return total_norm
