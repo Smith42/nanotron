@@ -1,8 +1,8 @@
 import dataclasses
 from abc import ABC, abstractmethod
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
-from typing import Callable, Dict, Iterator, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
 from torch.distributed import GradBucket
@@ -101,6 +101,8 @@ class FP32GradientAccumulator(GradientAccumulator):
             for name, (start_weight, end_weight, param) in segment_index.items()
         }
 
+        self._step_copy_groups: List[Tuple[List[torch.Tensor], List[torch.Tensor]]] = []
+        grouped_copies: Dict[Tuple[torch.device, torch.dtype], Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
         with torch.inference_mode():
             for _, elt in self.parameters.items():
                 fp32_param = elt["fp32"]
@@ -114,6 +116,15 @@ class FP32GradientAccumulator(GradientAccumulator):
 
                 # Set requires_grad=True
                 fp32_param.requires_grad = True
+
+                # Unwrap SlicedFlatTensor once so step() avoids per-param __torch_dispatch__ overhead.
+                raw_half = getattr(half_param, "sliced_flat_tensor", half_param).detach()
+                key = (raw_half.device, raw_half.dtype)
+                if key not in grouped_copies:
+                    grouped_copies[key] = ([], [])
+                grouped_copies[key][0].append(raw_half)
+                grouped_copies[key][1].append(fp32_param.detach())
+        self._step_copy_groups = list(grouped_copies.values())
 
         self._is_accumulation_sync_step = False
         # We need the last allreduce handle to make sure it finishes before the optimizer step
@@ -206,10 +217,40 @@ class FP32GradientAccumulator(GradientAccumulator):
     def backward(self, loss: torch.Tensor):
         result = loss.backward()
 
-        for name, elt in self.fp32_grad_buffers.items():
-            self._accumulate_grad(name=name, half_param=elt["half"])
+        if self._is_accumulation_sync_step is False:
+            grouped_adds: Dict[Tuple[torch.device, torch.dtype], Tuple[List[torch.Tensor], List[torch.Tensor]]] = (
+                defaultdict(lambda: ([], []))
+            )
+            for name, elt in self.fp32_grad_buffers.items():
+                half_param = elt["half"]
+                assert half_param.grad is not None, f"Expected param {name} to have gradient."
+                fp32_grad = elt["fp32_grad"]
+                key = (half_param.grad.device, half_param.grad.dtype)
+                grouped_adds[key][0].append(fp32_grad)
+                grouped_adds[key][1].append(half_param.grad)
+            for fp32_grads, half_grads in grouped_adds.values():
+                torch._foreach_add_(fp32_grads, half_grads)
+            for name, elt in self.fp32_grad_buffers.items():
+                self._finalize_accumulated_grad(name=name, half_param=elt["half"])
+        else:
+            for name, elt in self.fp32_grad_buffers.items():
+                self._accumulate_grad(name=name, half_param=elt["half"])
 
         return result
+
+    def _finalize_accumulated_grad(self, name: str, half_param: NanotronParameter) -> None:
+        fp32_grad = self.get_grad_buffer(name=name)
+        half_param.grad = None
+        if name in self.parameters:
+            fp32_param = self.parameters[name]["fp32"]
+            if hasattr(self, "param_name_to_offsets"):
+                if name not in self.param_name_to_offsets:
+                    return
+                start_offset, end_offset = self.param_name_to_offsets[name]
+                grad = fp32_grad.view(-1)[start_offset:end_offset]
+            else:
+                grad = fp32_grad
+            fp32_param.grad = grad
 
     @torch.profiler.record_function("FP32GradientAccumulator._accumulate_grad")
     def _accumulate_grad(self, name: str, half_param: NanotronParameter) -> None:
@@ -222,21 +263,7 @@ class FP32GradientAccumulator(GradientAccumulator):
             fp32_grad.add_(half_param.grad)
             # In case _is_accumulation_sync_step = True: no need to add half gradients, because it's done in the allreduce hook
 
-        # TODO @thomasw21: Is it better to set to zero instead?
-        half_param.grad = None
-
-        # In the case an optimizer decides to set it to None, we need to re-assign previous buffer
-        if name in self.parameters:
-            fp32_param = self.parameters[name]["fp32"]
-            if hasattr(self, "param_name_to_offsets"):
-                if name not in self.param_name_to_offsets:
-                    # When `name` isn't in `param_name_to_offsets` it means the slice is empty.
-                    return
-                start_offset, end_offset = self.param_name_to_offsets[name]
-                grad = fp32_grad.view(-1)[start_offset:end_offset]
-            else:
-                grad = fp32_grad
-            fp32_param.grad = grad
+        self._finalize_accumulated_grad(name=name, half_param=half_param)
 
     @contextmanager
     def no_sync(self):
@@ -259,12 +286,8 @@ class FP32GradientAccumulator(GradientAccumulator):
         In case where OptimizerFromGradientAccumulator and gradient_accumulator_builder are using different parameters (e.g ZeRO).
         We need to update only the parameters that were updated by the optimizer.
         """
-        for name in self.parameters.keys():
-            fp32_param = self.parameters[name]["fp32"]
-            half_param = self.parameters[name]["half"]
-            # TODO @nouamane: should we use a fused kernel to copy?
-            # Copy weights from full precision to half precision
-            half_param.copy_(fp32_param)
+        for half_params, fp32_params in self._step_copy_groups:
+            torch._foreach_copy_(half_params, fp32_params)
 
     @torch.profiler.record_function("FP32GradientAccumulator.zero_grad")
     def zero_grad(self):
@@ -340,10 +363,15 @@ def get_fp32_accum_hook(
 
         # Add new incoming gradient
         # with torch.cuda.stream(s):
+        fp32_grads = []
+        bucket_grads = []
         for param, grad in zip(bucket.parameters(), bucket.gradients()):
             name = param_id_to_name[id(param)]
             fp32_grad_buffer = accumulator.get_grad_buffer(name)
-            fp32_grad_buffer.add_(grad.view_as(fp32_grad_buffer))
+            fp32_grads.append(fp32_grad_buffer)
+            bucket_grads.append(grad.view_as(fp32_grad_buffer))
+        if fp32_grads:
+            torch._foreach_add_(fp32_grads, bucket_grads)
 
         # sync across dp
         if dp_cp_pg.size() == 1:
