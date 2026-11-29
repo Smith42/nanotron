@@ -91,6 +91,29 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
         optimizer = optimizer_builder(param_groups_in_rank)
         super().__init__(optimizer=optimizer, id_to_name=optimizer.id_to_name)
 
+        # Cache per-rank non-empty flat views once so _all_gather_params avoids O(N_params * DP) work per step.
+        self._all_gather_ranks: List[Tuple[List[torch.Tensor], List[int], int]] = []
+        if self.dp_pg.size() > 1:
+            all_named = [
+                (name, param.detach().view(-1))
+                for group in self.zero_named_param_groups
+                for name, param in group["named_params"]
+            ]
+            if all_named:
+                device, dtype = all_named[0][1].device, all_named[0][1].dtype
+                assert all(t.device == device and t.dtype == dtype for _, t in all_named)
+                ranks = []
+                for dp_rank in range(self.dp_pg.size()):
+                    views = [
+                        t[slice(*self.param_name_to_dp_rank_offsets[name][dp_rank])]
+                        for name, t in all_named
+                        if dp_rank in self.param_name_to_dp_rank_offsets[name]
+                    ]
+                    sizes = [t.numel() for t in views]
+                    ranks.append((views, sizes, sum(sizes)))
+                if any(numel for _, _, numel in ranks):
+                    self._all_gather_ranks = ranks
+
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
         """Performs a single optimization step (parameter update)."""
@@ -217,39 +240,28 @@ class ZeroDistributedOptimizer(InheritFromOtherOptimizer):
     @torch.profiler.record_function("all_gather_params")
     def _all_gather_params(self):
         """All gather updated params"""
-        all_named_tensors_to_gather = [
-            (name, param.view(-1))
-            for named_param_groups in self.zero_named_param_groups
-            for name, param in named_param_groups["named_params"]
-        ]
-
-        if len(all_named_tensors_to_gather) == 0:
-            # No need to broadcast if there's nothing
-            return
-
-        if self.dp_pg.size() == 1:
-            # They should already be updated
+        if not self._all_gather_ranks:
             return
 
         current_dp_rank = dist.get_rank(self.dp_pg)
-        dist.all_gather_coalesced(
-            output_tensor_lists=[
-                [
-                    tensor[slice(*self.param_name_to_dp_rank_offsets[name][dp_rank])]
-                    if dp_rank in self.param_name_to_dp_rank_offsets[name]
-                    else torch.empty(0, dtype=tensor.dtype, device=tensor.device)
-                    for dp_rank in range(self.dp_pg.size())
-                ]
-                for name, tensor in all_named_tensors_to_gather
-            ],
-            input_tensor_list=[
-                tensor[slice(*self.param_name_to_dp_rank_offsets[name][current_dp_rank])]
-                if current_dp_rank in self.param_name_to_dp_rank_offsets[name]
-                else torch.empty(0, dtype=tensor.dtype, device=tensor.device)
-                for name, tensor in all_named_tensors_to_gather
-            ],
-            group=self.dp_pg,
-        )
+        first = next(views[0] for views, _, _ in self._all_gather_ranks if views)
+        dp_size = len(self._all_gather_ranks)
+        max_numel = max(numel for _, _, numel in self._all_gather_ranks)
+
+        local_views, _, local_numel = self._all_gather_ranks[current_dp_rank]
+        output_buffer = first.new_empty(dp_size * max_numel)
+        rank_buffers = output_buffer.view(dp_size, max_numel)
+        input_buffer = rank_buffers[current_dp_rank]
+        if local_views:
+            torch.cat(local_views, out=input_buffer[:local_numel])
+        if local_numel < max_numel:
+            input_buffer[local_numel:].zero_()
+
+        dist.all_gather_into_tensor(output_buffer, input_buffer, group=self.dp_pg)
+
+        for dp_rank, ((views, sizes, numel), buf) in enumerate(zip(self._all_gather_ranks, rank_buffers)):
+            if dp_rank != current_dp_rank and views:
+                torch.split_with_sizes_copy(buf[:numel], sizes, out=views)
 
 
 # Helpers
