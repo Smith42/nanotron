@@ -1,4 +1,4 @@
-"""Tests for AstroPT3 flow recompute_layer wiring and empty-modality sync skip."""
+"""Tests for AstroPT3 flow recompute_layer wiring, empty-modality sync skip, and bf16 fp32 flow precision."""
 
 import torch
 
@@ -66,11 +66,13 @@ def test_astropt3_embedding_wires_recompute_layer_and_skips_empty_object_ids(mon
     }
     modality_masks = {n: torch.zeros(1, seq_len, dtype=torch.bool) for n in names}
     modality_masks["spectra"][0, 1:5] = True
-    modality_values["spectra"] = torch.randn(4, 64)
+    modality_values["spectra"] = torch.full((4, 64), 1.003)  # rounds to 1.0 in bf16
     modality_positions["spectra"] = torch.linspace(0, 1, 4).unsqueeze(-1)
 
-    out = emb_off(input_ids, position_ids, modality_values, modality_positions, modality_masks)
-    assert out["spectra_z"].shape == (4, 64)
+    out = emb_off.bfloat16().eval()(input_ids, position_ids, modality_values, modality_positions, modality_masks)
+    assert out["input_embeds"].dtype == torch.bfloat16
+    assert torch.equal(out["spectra_z"], modality_values["spectra"])
     assert out["legacy_north_g_z"].shape == (0, 64)
+    assert out["legacy_north_g_z"].dtype == torch.float32
     # flow_object_ids was called ONLY for the present spectra modality, never for empty image flows.
     assert seen_counts == [4]

@@ -290,7 +290,7 @@ class AstroPT3Embedding(nn.Module):
             if name not in self.scalar_names:
                 values = self._add_noise(values, self.pre_flow_noise_max[name] * pre_flow_scale)
                 z, logdet = self.flows[name](
-                    values.to(input_embeds.dtype),
+                    values,
                     modality_positions[name],
                     flow_object_ids(position_ids, modality_masks[name])
                     if values.shape[0]
@@ -299,7 +299,7 @@ class AstroPT3Embedding(nn.Module):
                 extras[f"{name}_z"] = z
                 extras[f"{name}_logdet"] = logdet
                 values = self._add_noise(z, latent_sigma)
-            # The affine flow may return fp32; only the embedded copy is cast, never the loss target.
+            # Keep observations/latents fp32 through the flow and loss; cast only the embedded copy.
             content = encoder(values.to(input_embeds.dtype)) + self.pos_embeds[name](modality_positions[name]).to(
                 input_embeds.dtype
             )
