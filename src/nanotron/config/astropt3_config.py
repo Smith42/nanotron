@@ -22,10 +22,10 @@ class AstroPT3Config(Qwen2Config):
     is_astropt3_config: bool = True
     modalities: Optional[List[dict]] = None
     eos_token_id: int = 1
-    vocab_size: int = 169
+    vocab_size: int = 256
     tie_word_embeddings: bool = False
     # jetformer regression head (mirrors the HF-side AstroPT3Config defaults):
-    # per-modality JetFormerFlow + GMMHead, loss = mean(NLL_GMM(z) - logdet).
+    # shared 4D photon flows + standalone RGB/scalar heads; loss = mean(NLL_GMM(z) - logdet).
     # noise_max -> noise_min is the flow-stability curriculum, annealed by the
     # trainer via set_jet_noise_frac(iteration / train_steps).
     jetformer_flow_steps: int = 8

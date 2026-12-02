@@ -6,9 +6,9 @@ This mirrors the HF release implementation in the ``astropt3`` package
 the upstream Qwen2 pipeline graph:
 
 - the vocab ``TensorParallelEmbedding`` block becomes :class:`AstroPT3Embedding`:
-  a 64-id special-token embedding plus additive per-modality deltas
-  ``encoder_m(value) + pos_embed_m(position)`` at placeholder slots, plus the
-  per-modality flow (data -> latent z, with logdet) jetformer needs;
+  a special-token embedding plus additive deltas from ``astropt3.modalities``
+  (shared ``FourSpaceEmbedder``, ``photon_2d``/``photon_1d`` flows and encoders,
+  standalone display-RGB flow/index ``pos_embeds``, and scalar encoders);
 - the ``lm_head`` + sharded-CE ``Loss`` blocks become :class:`AstroPT3ModalityHead`
   (per-modality GMM heads applied one position LEFT of each modality token —
   astroPT's ``starts-1`` alignment) plus :class:`AstroPT3Loss` (the family-
@@ -41,14 +41,12 @@ still participate in autograd (with zero gradient) so DDP never sees unused
 parameters.
 """
 
-import math
 import os
 from contextlib import nullcontext
 from typing import Dict, Optional, Union, cast
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from nanotron import distributed as dist
 from nanotron import logging
@@ -76,121 +74,11 @@ from nanotron.scaling.parametrization import SpectralMupParametrizator, Standard
 logger = logging.get_logger(__name__)
 
 
-# --- modality modules -------------------------------------------------------
-# Deliberately duplicated from the HF-side astropt3.modalities (two
-# implementations, one weight source of truth). Attribute names (c_fc, embed)
-# are part of the conversion contract in tools/astropt3/convert_weights.py —
-# keep them in sync.
-
-
-class Encoder(nn.Module):
-    """Data space -> embedding space: a single linear projection. Replicated across TP."""
-
-    def __init__(self, hidden_size: int, in_size: int, bias: bool = False):
-        super().__init__()
-        self.c_fc = nn.Linear(in_size, hidden_size, bias=bias)
-
-    def forward(self, x):
-        return self.c_fc(x)
-
-
-class PositionEmbedder(nn.Module):
-    """Per-modality positional embedding added at the input. Replicated across TP."""
-
-    def __init__(self, hidden_size: int, modality: dict, bias: bool = False):
-        super().__init__()
-        self.pos_type = modality.get("pos_type", "index")
-        if self.pos_type == "index":
-            self.embed = nn.Embedding(modality.get("max_positions", 1024), hidden_size)
-        elif self.pos_type == "continuous":
-            self.embed = nn.Linear(modality.get("pos_input_size", 1), hidden_size, bias=bias)
-        else:
-            raise ValueError(f"unknown pos_type {self.pos_type!r}")
-
-    def forward(self, pos):
-        if self.pos_type == "index":
-            return self.embed(pos)
-        return self.embed(pos.to(self.embed.weight.dtype))
-
-
-# --- jetformer regression-head modules --------------------------------------
-# Duplicated from the HF-side astropt3.modalities with IDENTICAL attribute
-# names (blocks.{i}.net.{0,2}, proj) — they are part of the conversion
-# contract in tools/astropt3/convert_weights.py. Per-modality loss becomes
-# mean(NLL_GMM(z) - logdet): exact likelihood in standardized patch space
-# (may be negative).
-
-
-class GMMHead(nn.Module):
-    """Embedding space -> raw GMM projection. Replicated across TP.
-
-    Unlike the HF twin this returns the raw ``[n, K*(1+2D)]`` projection —
-    a single tensor, so the pipeline-block key set keeps its shape — and the
-    loss unpacks it via :func:`unpack_gmm_params`.
-    """
-
-    def __init__(self, hidden_size: int, out_size: int, k: int, bias: bool = False):
-        super().__init__()
-        self.k = k
-        self.d = out_size
-        self.proj = nn.Linear(hidden_size, k * (1 + 2 * out_size), bias=bias)
-
-    def forward(self, h):
-        return self.proj(h)
-
-
-class CategoricalHead(nn.Module):
-    """Embedding space -> class logits for a categorical scalar (HF twin:
-    ``astropt3.modalities.CategoricalHead``). Replicated across TP."""
-
-    def __init__(self, hidden_size: int, categories: int):
-        super().__init__()
-        self.proj = nn.Linear(hidden_size, categories, bias=False)
-
-    def forward(self, h):
-        return self.proj(h)
-
-
-def unpack_gmm_params(pred: torch.Tensor, k: int, d: int):
-    """[n, K*(1+2D)] raw projection -> (logits_pi, mu, log_sigma); mirrors the
-    HF GMMHead.forward reshape and log-sigma clamp exactly."""
-    out = pred.view(*pred.shape[:-1], k, 1 + 2 * d)
-    logits_pi = out[..., 0]
-    mu = out[..., 1 : 1 + d]
-    log_sigma = out[..., 1 + d :].clamp(-7.0, 2.0)
-    return logits_pi, mu, log_sigma
-
-
-def gmm_nll(y, logits_pi, mu, log_sigma):
-    """Per-token negative log-likelihood of y under the predicted GMM.
-
-    y: (..., D); logits_pi: (..., K); mu/log_sigma: (..., K, D) -> (...,).
-    """
-    diff = y.unsqueeze(-2) - mu
-    logp = (
-        -0.5 * (diff.pow(2) * torch.exp(-2 * log_sigma)).sum(dim=-1)
-        - log_sigma.sum(dim=-1)
-        - 0.5 * mu.size(-1) * math.log(2 * math.pi)
-    )
-    return -torch.logsumexp(F.log_softmax(logits_pi, dim=-1) + logp, dim=-1)
-
-
-def left_shift_mask(mask: torch.Tensor) -> torch.Tensor:
-    """[b, s] bool -> True at t iff mask[t+1] is True (last column False).
-
-    Hidden states at these positions predict the modality values at t+1
-    (``<|begin_m|>`` predicts patch 0).
-    """
-    shifted = torch.zeros_like(mask)
-    shifted[:, :-1] = mask[:, 1:]
-    return shifted
-
-
 # --- pipeline blocks --------------------------------------------------------
 
 
 class AstroPT3Embedding(nn.Module):
-    """64-id token embedding + additive modality deltas at placeholder slots."""
+    """Token embedding + shared 4D photon flows / standalone modality deltas."""
 
     def __init__(
         self,
@@ -213,37 +101,13 @@ class AstroPT3Embedding(nn.Module):
             pg=tp_pg,
             mode=tp_mode,
         )
-        self.encoders = nn.ModuleDict(
-            {
-                name: Encoder(config.hidden_size, config.modality(name)["input_size"])
-                for name in config.modality_names()
-            }
-        )
-        self.pos_embeds = nn.ModuleDict(
-            {name: PositionEmbedder(config.hidden_size, config.modality(name)) for name in config.modality_names()}
-        )
-        # ADR 0008: scalar modalities never flow — raw normalized value is
-        # both the embedded input and the GMM target (mirrors the HF side)
-        self.scalar_names = {name for name in config.modality_names() if config.modality(name)["family"] == "scalar"}
-        from astropt3.flows import JetFormerFlow
+        from astropt3.modalities import build_modality_inputs, modality_plan
 
-        self.flows = nn.ModuleDict()
-        for name in config.modality_names():
-            if name in self.scalar_names:
-                continue
-            modality = config.modality(name)
-            self.flows[name] = JetFormerFlow(
-                modality["input_size"],
-                steps=config.jetformer_flow_steps,
-                hidden_dim=config.jetformer_flow_hidden,
-                depth=config.jetformer_flow_depth,
-                num_heads=config.jetformer_flow_heads,
-                pos_type=modality.get("pos_type", "index"),
-                max_positions=modality.get("max_positions", 1024),
-                pos_input_size=modality.get("pos_input_size", 1),
-                checkpoint_couplings=bool(parallel_config and parallel_config.recompute_layer),
-            )
-        self.pre_flow_noise_max = {name: config.modality(name).get("pre_flow_noise_max", 0.0) for name in self.flows}
+        self.modality_plan = modality_plan(config.modalities)
+        self.box_embedder, self.encoders, self.flows, self.pos_embeds = build_modality_inputs(
+            config,
+            checkpoint_couplings=bool(parallel_config and parallel_config.recompute_layer),
+        )
         self.jetformer_noise_max = config.jetformer_noise_max
         self.jetformer_noise_min = config.jetformer_noise_min
         self.jet_noise_frac = 1.0
@@ -268,81 +132,66 @@ class AstroPT3Embedding(nn.Module):
         input_ids: torch.Tensor,  # [batch_size, seq_length]
         position_ids: torch.Tensor,  # [batch_size, seq_length]
         modality_values: Dict[str, torch.Tensor],  # name -> [n_m, input_size]
-        modality_positions: Dict[str, torch.Tensor],  # name -> [n_m] or [n_m, pos_dim]
+        modality_positions: Dict[str, torch.Tensor],  # name -> [n_m] or [n_m, BOX_DIM]
         modality_masks: Dict[str, torch.Tensor],  # name -> bool [batch_size, seq_length]
     ):
-        from astropt3.flows import flow_object_ids, pre_flow_noise_scale
+        from astropt3.modalities import embed_modalities, noise_sigmas
 
-        input_embeds = self.token_embedding(input_ids.view(-1))  # [b*s, hidden]
-        delta = torch.zeros_like(input_embeds)
-        extras = {}
-        pre_flow_scale = pre_flow_noise_scale(self.jet_noise_frac) if self.training else 0.0
-        latent_sigma = 0.0
-        if self.training:
-            latent_sigma = self.jetformer_noise_max + (
-                self.jetformer_noise_min - self.jetformer_noise_max
-            ) * self.jet_noise_frac
-        # Always run every encoder (even on zero-length values): the empty
-        # index_put keeps absent modalities in the autograd graph with zero
-        # gradient, so DDP never sees unused parameters.
-        for name, encoder in self.encoders.items():
-            values = modality_values[name]
-            if name not in self.scalar_names:
-                values = self._add_noise(values, self.pre_flow_noise_max[name] * pre_flow_scale)
-                z, logdet = self.flows[name](
-                    values,
-                    modality_positions[name],
-                    flow_object_ids(position_ids, modality_masks[name])
-                    if values.shape[0]
-                    else position_ids.new_empty((0,)),
-                )
-                extras[f"{name}_z"] = z
-                extras[f"{name}_logdet"] = logdet
-                values = self._add_noise(z, latent_sigma)
-            # Keep observations/latents fp32 through the flow and loss; cast only the embedded copy.
-            content = encoder(values.to(input_embeds.dtype)) + self.pos_embeds[name](modality_positions[name]).to(
-                input_embeds.dtype
-            )
-            delta = delta.index_put((modality_masks[name].view(-1),), content.to(input_embeds.dtype))
-        return {"input_embeds": input_embeds + delta, "position_ids": position_ids, **extras}
+        pre_flow_scale, latent_sigma = noise_sigmas(
+            self.jet_noise_frac, self.jetformer_noise_max, self.jetformer_noise_min, self.training
+        )
+        # Always run every shared/standalone module (even on zero-length values)
+        # so DDP never sees unused parameters; keep_empty_in_graph handles that
+        # with zero host syncs.
+        input_embeds, flow_targets, flow_logdets = embed_modalities(
+            self,
+            self.token_embedding(input_ids.view(-1)),
+            input_ids,
+            position_ids,
+            modality_values,
+            modality_masks,
+            modality_positions,
+            pre_flow_scale=pre_flow_scale,
+            latent_sigma=latent_sigma,
+            add_noise=self._add_noise,
+            keep_empty_in_graph=True,
+        )
+        return {
+            "input_embeds": input_embeds,
+            "position_ids": position_ids,
+            **{f"{name}_z": z for name, z in flow_targets.items()},
+            **{f"{name}_logdet": ld for name, ld in flow_logdets.items()},
+        }
 
 
 class AstroPT3ModalityHead(nn.Module):
-    """Per-modality regression decoders at ``starts-1``-aligned positions."""
+    """Shared 4D photon and standalone regression decoders at ``starts-1``-aligned positions."""
 
     def __init__(self, config: AstroPT3Config):
         super().__init__()
-        scalar_names = {
-            name
-            for name in config.modality_names()
-            if config.modality(name)["family"] == "scalar"
-        }
-        decoders = {}
-        for name in config.modality_names():
-            input_size = config.modality(name)["input_size"]
-            # ADR 0008 scalars are GMM-headed directly, over the same k as
-            # every other modality's GMMHead.
-            k = config.scalar_gmm_k if name in scalar_names else config.jetformer_gmm_k
-            categories = config.modality(name).get("categories", 0)
-            decoders[name] = (
-                CategoricalHead(config.hidden_size, categories)
-                if categories
-                else GMMHead(config.hidden_size, input_size, k)
-            )
-        self.decoders = nn.ModuleDict(decoders)
+        from astropt3.modalities import build_modality_decoders, modality_plan
+
+        self.modality_plan = modality_plan(config.modalities)
+        self.decoders = build_modality_decoders(config, unpack=False)
 
     def forward(
         self,
         hidden_states: torch.Tensor,  # [batch_size*seq_length, hidden]
         modality_masks: Dict[str, torch.Tensor],  # name -> bool [batch_size, seq_length]
     ):
+        from astropt3.modalities import left_shift_mask
+
         # hidden_states are flattened row-major, matching the collator's
         # concatenation order of modality_values — boolean indexing aligns
         # predictions with targets without explicit indices.
         out = {}
-        for name, decoder in self.decoders.items():
-            pred_positions = left_shift_mask(modality_masks[name]).view(-1)
-            out[f"{name}_pred"] = decoder(hidden_states[pred_positions])
+        for group, members in self.modality_plan.group_members.items():
+            h_list = [hidden_states[left_shift_mask(modality_masks[name]).reshape(-1)] for name in members]
+            preds = self.decoders[group](torch.cat(h_list, dim=0)).split([h.shape[0] for h in h_list])
+            for name, pred in zip(members, preds, strict=True):
+                out[f"{name}_pred"] = pred
+        for name in self.modality_plan.standalone_names:
+            out[f"{name}_pred"] = self.decoders[name](hidden_states[left_shift_mask(modality_masks[name]).reshape(-1)])
         return out
 
 
@@ -380,26 +229,30 @@ def peak_tflops_per_gpu() -> Optional[float]:
 def modality_flops_per_token(config: AstroPT3Config) -> Dict[str, float]:
     """Forward FLOPs per loss-bearing token, per modality.
 
-    Priced against the modules in this file: :class:`Encoder`,
-    :class:`PositionEmbedder`, :class:`GMMHead`, and, for patch modalities,
-    ``astropt3.flows.JetFormerFlow``. A linear layer costs ``2 * in * out``;
-    an index position embedding is a lookup and costs nothing.
+    Priced against ``astropt3.modalities`` (``FourSpaceEmbedder``, ``Encoder``,
+    ``GMMHead``, ``CategoricalHead``) and ``astropt3.flows.JetFormerFlow``. A
+    linear layer costs ``2 * in * out``; index embeddings are lookups and cost nothing.
 
     ADR 0014 §3 requires this to be recomputed per model config — per-band
     changes both the token count and the head width, so arms must never
     share a pinned constant.
     """
+    from astropt3.modalities import FOURIER_DIM, photon_group
+
     hidden = config.hidden_size
     per_token: Dict[str, float] = {}
     for name in config.modality_names():
         modality = config.modality(name)
         width = modality["input_size"]
         scalar = modality["family"] == "scalar"
+        is_photon = photon_group(modality) is not None
 
         flops = 2 * width * hidden  # Encoder: one Linear
 
-        if modality.get("pos_type", "index") == "continuous":
-            flops += 2 * modality.get("pos_input_size", 1) * hidden
+        if is_photon:
+            # FourSpaceEmbedder: fc1 + obs_proj + query_proj + flow_proj
+            h = config.jetformer_flow_hidden
+            flops += 2 * FOURIER_DIM * hidden + 4 * hidden * hidden + 2 * hidden * h
 
         if modality.get("categories", 0):
             flops += 2 * hidden * modality["categories"]
@@ -409,16 +262,16 @@ def modality_flops_per_token(config: AstroPT3Config) -> Dict[str, float]:
         else:
             k = config.jetformer_gmm_k
             flops += 2 * hidden * k * (1 + 2 * width)
-            # JetFormerFlow, per coupling: Linear(D/2 -> H) [+ continuous
-            # position Linear] + depth x (qkv 3H^2 + out H^2 + MLP 8H^2 linears,
-            # plus QK^T and AV over the span) + Linear(H -> D).
+            # JetFormerFlow, per coupling: Linear(D/2 -> H) [+ photon box Linear] +
+            # depth x (qkv 3H^2 + out H^2 + MLP 8H^2 linears, plus QK^T and AV
+            # over the span) + Linear(H -> D).
             # shortcut: span length is max_positions (an upper bound; images use 144 of 361), so attention FLOPs
             # are overstated; pass the real per-modality span length if MFU must be exact.
             h = config.jetformer_flow_hidden
             span = modality.get("max_positions", 1024)
             coupling = 2 * (width // 2) * h + 2 * h * width
-            if modality.get("pos_type", "index") == "continuous":
-                coupling += 2 * modality.get("pos_input_size", 1) * h
+            if is_photon:
+                coupling += 2 * h * h
             coupling += config.jetformer_flow_depth * (2 * 12 * h * h + 4 * span * h)
             flops += config.jetformer_flow_steps * coupling
 
@@ -441,75 +294,39 @@ class AstroPT3Loss(nn.Module):
 
     def __init__(self, config: AstroPT3Config):
         super().__init__()
+        from astropt3.modalities import modality_plan
+
         self.gmm_k = config.jetformer_gmm_k
         self.scalar_gmm_k = config.scalar_gmm_k
-        self.scalar_names = {name for name in config.modality_names() if config.modality(name)["family"] == "scalar"}
-        self.modality_dims = {name: config.modality(name)["input_size"] for name in config.modality_names()}
-        self.modality_families = {name: config.modality(name)["family"] for name in config.modality_names()}
-        self.categorical_names = {
-            name for name in config.modality_names() if config.modality(name).get("categories", 0)
-        }
+        self.modality_plan = modality_plan(config.modalities)
 
     def forward(
         self,
         modality_values: Dict[str, torch.Tensor],  # name -> [n_m, input_size] (scalar targets)
         **predictions: torch.Tensor,  # {name}_pred + {name}_z / {name}_logdet
     ) -> Dict[str, torch.Tensor]:
-        graph_zero = None
-        sums, counts = [], []
-        family_sums: Dict[str, torch.Tensor] = {}
-        family_counts: Dict[str, int] = dict.fromkeys(FAMILIES, 0)
-        for name in self.modality_dims:
-            pred = predictions[f"{name}_pred"]
-            count = pred.shape[0]
-            counts.append(count)
-            if not count:
-                mod_loss = pred.sum().float()  # 0.0, but keeps the decoder in the graph
-                graph_zero = mod_loss if graph_zero is None else graph_zero + mod_loss
-                sums.append(mod_loss.detach())
-                continue
-            if name in self.categorical_names:
-                # one-hot target -> class index; cross-entropy (HF twin mirrors this)
-                token_loss = F.cross_entropy(pred.float(), modality_values[name].argmax(dim=-1), reduction="none")
-            elif name in self.scalar_names:
-                # ADR 0008: GMM NLL on the raw normalized scalar — no flow,
-                # no logdet
-                logits_pi, mu, log_sigma = unpack_gmm_params(pred.float(), self.scalar_gmm_k, self.modality_dims[name])
-                token_loss = gmm_nll(modality_values[name].float(), logits_pi, mu, log_sigma)
-            else:
-                # exact patch-space likelihood: NLL_GMM(z) - logdet (can go
-                # negative); z/logdet both come from the same flow pass
-                logits_pi, mu, log_sigma = unpack_gmm_params(pred.float(), self.gmm_k, self.modality_dims[name])
-                nll = gmm_nll(predictions[f"{name}_z"].float(), logits_pi, mu, log_sigma)
-                token_loss = nll - predictions[f"{name}_logdet"].float()
-            sums.append(token_loss.detach().sum())
-            family = self.modality_families[name]
-            # patch tokens in nats per dimension; scalar tokens as they are
-            pooled = token_loss.sum()
-            if family != "scalar":
-                pooled = pooled / self.modality_dims[name]
-            family_sums[family] = pooled if family not in family_sums else family_sums[family] + pooled
-            family_counts[family] += count
+        from astropt3.modalities import compute_modality_losses
 
-        total = graph_zero
-        weight_sum = 0.0
-        family_weights = {"image": 1.0, "spectrum": 1.0, "scalar": 0.1}
-        for family in family_weights:
-            if family not in family_sums:
-                continue
-            family_loss = family_sums[family] / family_counts[family]
-            weighted = family_weights[family] * family_loss
-            total = weighted if total is None else total + weighted
-            weight_sum += family_weights[family]
-        if total is None:
-            raise ValueError("AstroPT3 loss received no modality predictions")
-        zero = total.new_zeros(())
-        for family in FAMILIES:
-            sums.append(family_sums[family].detach() if family in family_sums else zero)
-            counts.append(family_counts[family])
+        plan = self.modality_plan
+        res = compute_modality_losses(
+            plan,
+            {name: predictions[f"{name}_pred"] for name in plan.names},
+            {
+                name: modality_values[name] if name in plan.scalar_names else predictions[f"{name}_z"]
+                for name in plan.names
+            },
+            {name: predictions[f"{name}_logdet"] for name in plan.names if name not in plan.scalar_names},
+            gmm_k=self.gmm_k,
+            scalar_gmm_k=self.scalar_gmm_k,
+            keep_empty_in_graph=True,
+        )
+        loss = res["loss"]
+        zero = loss.new_zeros(())
+        sums = [*res["sums"], *(res["family_sums"][f].detach() if f in res["family_sums"] else zero for f in FAMILIES)]
+        counts = [*res["counts"], *(res["family_counts"][f] for f in FAMILIES)]
         # Pack counts in fp64 so a large global step does not round away targets.
-        loss_stats = torch.stack((torch.stack(sums), total.new_tensor(counts, dtype=torch.float64)), dim=1)
-        return {"loss": total / weight_sum if weight_sum else total, "loss_stats": loss_stats}
+        loss_stats = torch.stack((torch.stack(sums), loss.new_tensor(counts, dtype=torch.float64)), dim=1)
+        return {"loss": loss, "loss_stats": loss_stats}
 
 
 def _packed_cu_seqlens(
