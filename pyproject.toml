@@ -14,7 +14,7 @@ classifiers = [
     "Topic :: Software Development"
 ]
 dependencies = [
-    "torch>=2.3.0",  # astropt3: _foreach_norm(..., dtype=torch.float) in clip_grad_norm requires PyTorch >= 2.3
+    "torch>=2.4.0",  # astropt3: _foreach_norm(..., dtype=torch.float) in clip_grad_norm requires PyTorch >= 2.4
     "pyyaml",
     "numpy",  # astropt3: relaxed from <2; the astropt3 data pipeline runs on numpy 2
     "packaging",
