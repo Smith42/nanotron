@@ -4,7 +4,12 @@ import torch
 
 from nanotron.config import ParallelismArgs
 from nanotron.config.astropt3_config import AstroPT3Config
-from nanotron.models.astropt3 import AstroPT3Embedding
+from nanotron.models.astropt3 import (
+    AstroPT3Embedding,
+    AstroPT3Loss,
+    AstroPT3ModalityHead,
+    modality_flops_per_token,
+)
 
 
 class _FakeTP:
@@ -77,3 +82,26 @@ def test_astropt3_embedding_wires_recompute_layer_and_preserves_fp32_flow_inputs
         ("photon_2d", 0, 0, torch.float32),
         ("photon_1d", 4, 4, torch.float32),
     ]
+
+    flops = modality_flops_per_token(cfg)
+    assert set(flops) == set(names) and all(v > 0 for v in flops.values())
+
+    train_emb = emb_on.bfloat16().train()
+    head = AstroPT3ModalityHead(cfg).bfloat16().train()
+    loss_fn = AstroPT3Loss(cfg).train()
+    emb_out = train_emb(input_ids, position_ids, modality_values, modality_positions, modality_masks)
+    preds = head(emb_out["input_embeds"], modality_masks)
+    loss_out = loss_fn(
+        modality_values,
+        **preds,
+        **{k: v for k, v in emb_out.items() if k.endswith(("_z", "_logdet"))},
+    )
+    assert torch.isfinite(loss_out["loss"])
+    assert loss_out["loss_stats"].shape == (len(names) + 3, 2)
+    assert loss_out["loss_stats"][names.index("spectra"), 1].item() == 4
+    assert loss_out["loss_stats"][names.index("legacy_north_g"), 1].item() == 0
+    loss_out["loss"].backward()
+    for module in (train_emb, head):
+        missing = [n for n, p in module.named_parameters() if p.requires_grad and p.grad is None]
+        assert not missing, f"missing grads with absent photon_2d group: {missing}"
+        assert all(torch.isfinite(p.grad).all() for p in module.parameters() if p.grad is not None)
