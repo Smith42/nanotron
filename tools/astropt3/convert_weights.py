@@ -10,6 +10,7 @@ Weight-name contract (modeled on examples/smollm3):
   HF (astropt3 package)  nanotron (models/astropt3.py)
   =====================  =====================================================
   model.embed_tokens.*   model.token_position_embeddings.pp_block.token_embedding.*
+  box_embedder.*         model.token_position_embeddings.pp_block.box_embedder.*
   encoders.{m}.*         model.token_position_embeddings.pp_block.encoders.{m}.*
   pos_embeds.{m}.*       model.token_position_embeddings.pp_block.pos_embeds.{m}.*
   decoders.{m}.*         model.modality_head.pp_block.decoders.{m}.*
@@ -43,8 +44,10 @@ from nanotron.trainer import mark_tied_parameters
 # HF-side parameter prefix -> nanotron parameter prefix, applied to the
 # modality modules.
 _MODALITY_PREFIX_MAP = {
+    "box_embedder.": "model.token_position_embeddings.pp_block.box_embedder.",
     "encoders.": "model.token_position_embeddings.pp_block.encoders.",
     "pos_embeds.": "model.token_position_embeddings.pp_block.pos_embeds.",
+    "flows.": "model.token_position_embeddings.pp_block.flows.",
     "decoders.": "model.modality_head.pp_block.decoders.",
 }
 
@@ -68,35 +71,23 @@ def get_weight_mapping(config: NanotronAstroPT3Config, nt_to_hf: bool = True) ->
         hf_to_nt_map[f"{hf_prefix}.input_layernorm.weight"] = f"{nt_prefix}.input_layernorm.weight"
         hf_to_nt_map[f"{hf_prefix}.post_attention_layernorm.weight"] = f"{nt_prefix}.post_attention_layernorm.weight"
 
-    # modality modules: every modality has an Encoder (c_fc.weight) and a
-    # GMMHead decoder (proj.weight); patch modalities additionally have a
-    # JetFormerFlow (its Linear/LayerNorm layers carry biases)
-    for mod in config.modalities or ():
-        name = mod["name"]
-        scalar = mod["family"] == "scalar"
-        hf_to_nt_map[f"encoders.{name}.c_fc.weight"] = f"{_MODALITY_PREFIX_MAP['encoders.']}{name}.c_fc.weight"
-        hf_to_nt_map[f"decoders.{name}.proj.weight"] = f"{_MODALITY_PREFIX_MAP['decoders.']}{name}.proj.weight"
-        hf_to_nt_map[f"pos_embeds.{name}.embed.weight"] = f"{_MODALITY_PREFIX_MAP['pos_embeds.']}{name}.embed.weight"
-        if not scalar:
-            from astropt3.flows import JetFormerFlow
+    # Build modality modules on meta using the shared HF/Nanotron builders so
+    # parameter names stay identical by construction without allocating memory.
+    from astropt3.modalities import build_modality_decoders, build_modality_inputs
 
-            # Only names are needed, so build the flow on meta: flows can outweigh small backbones.
-            with torch.device("meta"):
-                flow = JetFormerFlow(
-                    mod["input_size"],
-                    steps=config.jetformer_flow_steps,
-                    hidden_dim=config.jetformer_flow_hidden,
-                    depth=config.jetformer_flow_depth,
-                    num_heads=config.jetformer_flow_heads,
-                    pos_type=mod.get("pos_type", "index"),
-                    max_positions=mod.get("max_positions", 1024),
-                    pos_input_size=mod.get("pos_input_size", 1),
-                )
-            # Permutations are deterministic nonpersistent buffers, not checkpoint parameters.
-            for suffix, _ in flow.named_parameters():
-                hf_to_nt_map[f"flows.{name}.{suffix}"] = (
-                    f"model.token_position_embeddings.pp_block.flows.{name}.{suffix}"
-                )
+    with torch.device("meta"):
+        box_embedder, encoders, flows, pos_embeds = build_modality_inputs(config)
+        decoders = build_modality_decoders(config, unpack=False)
+    for prefix, module in (
+        ("box_embedder.", box_embedder),
+        ("encoders.", encoders),
+        ("pos_embeds.", pos_embeds),
+        ("flows.", flows),
+        ("decoders.", decoders),
+    ):
+        if module is not None:
+            for suffix, _ in module.named_parameters():
+                hf_to_nt_map[f"{prefix}{suffix}"] = f"{_MODALITY_PREFIX_MAP[prefix]}{suffix}"
 
     if nt_to_hf:
         nt_to_hf_map = {}
