@@ -396,8 +396,9 @@ class LRSchedulerArgs:
     lr_warmup_style: linear or constant
     lr_decay_style: linear, cosine or 1-sqrt
     min_decay_lr: minimum learning rate after decay
-    lr_decay_steps: optional number of steps to decay the learning rate otherwise will default to train_steps - lr_warmup_steps
+    lr_decay_steps: optional number of steps to decay the learning rate otherwise will default to train_steps - lr_warmup_steps - lr_decay_tail_steps
     lr_decay_starting_step: optional number of steps to decay the learning rate otherwise will default to lr_warmup_steps
+    lr_decay_tail_steps: optional trailing steps decaying linearly from min_decay_lr to 0
     """
 
     learning_rate: float
@@ -407,6 +408,7 @@ class LRSchedulerArgs:
     lr_decay_steps: Optional[int] = None
     lr_decay_starting_step: Optional[int] = None
     min_decay_lr: float = None
+    lr_decay_tail_steps: int = 0
 
     def __post_init__(self):
         if self.lr_warmup_style not in ["linear", "constant"]:
@@ -423,6 +425,12 @@ class LRSchedulerArgs:
             )
         if self.min_decay_lr is None:
             self.min_decay_lr = self.learning_rate
+        if (
+            isinstance(self.lr_decay_tail_steps, bool)
+            or not isinstance(self.lr_decay_tail_steps, int)
+            or self.lr_decay_tail_steps < 0
+        ):
+            raise ValueError(f"lr_decay_tail_steps must be a non-negative int, got {self.lr_decay_tail_steps!r}")
 
 
 @dataclass
@@ -521,9 +529,8 @@ class Config:
             ), f"Profiling steps ({total_profiling_steps}) must be less than or equal to train steps ({self.tokens.train_steps})"
 
         if self.optimizer is not None and self.optimizer.learning_rate_scheduler.lr_decay_steps is None:
-            self.optimizer.learning_rate_scheduler.lr_decay_steps = (
-                self.tokens.train_steps - self.optimizer.learning_rate_scheduler.lr_warmup_steps
-            )
+            sched = self.optimizer.learning_rate_scheduler
+            sched.lr_decay_steps = self.tokens.train_steps - sched.lr_warmup_steps - sched.lr_decay_tail_steps
 
         if self.data_stages is not None:
             self.data_stages = sorted(self.data_stages, key=lambda stage: stage.start_training_step)

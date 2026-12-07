@@ -77,12 +77,14 @@ def init_random_states(parallel_config: ParallelismArgs, tp_pg: ProcessGroup):
 
 
 def lr_scheduler_builder(optimizer: Optimizer, lr_scheduler_args: LRSchedulerArgs, total_training_steps: int):
+    tail_steps = lr_scheduler_args.lr_decay_tail_steps
     if lr_scheduler_args.lr_decay_steps is None:
         lr_decay_steps = total_training_steps
         if lr_scheduler_args.lr_warmup_steps is not None:
             lr_decay_steps -= lr_scheduler_args.lr_warmup_steps
         if lr_scheduler_args.lr_decay_starting_step is not None:
             lr_decay_steps -= lr_scheduler_args.lr_decay_starting_step
+        lr_decay_steps -= tail_steps
     else:
         lr_decay_steps = lr_scheduler_args.lr_decay_steps
 
@@ -108,14 +110,14 @@ def lr_scheduler_builder(optimizer: Optimizer, lr_scheduler_args: LRSchedulerArg
         - warmup,
         - optional: constant (if lr_decay_starting_step is set)
         - decay
-        - optional: constant (if lr_decay_steps and/or lr_decay_starting_step are set)
+        - optional: constant at min_decay_lr, or linear tail decay from min_decay_lr to 0 (if lr_decay_tail_steps > 0)
         Warmup starts at lr=0 and ends at `lr=lr`
         Then it stays constant at lr if lr_decay_starting_step is set and larger than lr_warmup_steps
-        Then it decays until `min_decay_lr` for lr_decay_steps if set, else: (total_training_steps - lr_warmup_steps or lr_decay_starting_step)
-        Then it stays constant at min_decay_lr if lr_decay_starting_step is set and total_training_steps is larger)
+        Then it decays until `min_decay_lr` for lr_decay_steps if set, else: (total_training_steps - lr_warmup_steps - lr_decay_tail_steps)
+        Then it either decays linearly from min_decay_lr to 0 over lr_decay_tail_steps, or stays constant at min_decay_lr.
         """
         # No warmup or decay
-        if lr_scheduler_args.lr_warmup_steps == 0 and lr_decay_steps == 0:
+        if lr_scheduler_args.lr_warmup_steps == 0 and lr_decay_steps == 0 and tail_steps == 0:
             return initial_lr
 
         # Warmup phase
@@ -153,6 +155,11 @@ def lr_scheduler_builder(optimizer: Optimizer, lr_scheduler_args: LRSchedulerArg
                 )
             else:
                 raise ValueError(f"Unknown decay style {lr_scheduler_args.lr_decay_style}")
+
+        # Optional linear tail decay from min_decay_lr to 0
+        elif tail_steps > 0:
+            tail_progress = min(max(current_step - (lr_decay_starting_step + lr_decay_steps), 0), tail_steps)
+            lmbda = lr_scheduler_args.min_decay_lr * (tail_steps - tail_progress) / tail_steps
 
         # Optional constant phase at min_decay_lr
         else:

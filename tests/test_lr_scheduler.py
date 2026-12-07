@@ -67,3 +67,61 @@ def test_resume_preserves_scheduler_and_learning_rates(tmp_path, monkeypatch, sa
             scheduler.step()
             resumed_optimizer.step()
             resumed.step()
+
+
+@pytest.mark.parametrize("bad", [-1, True, 1.5, None])
+def test_lr_decay_tail_steps_rejects_invalid(bad):
+    with pytest.raises(ValueError, match="lr_decay_tail_steps"):
+        LRSchedulerArgs(
+            learning_rate=3e-4,
+            lr_warmup_style="linear",
+            lr_decay_style="cosine",
+            min_decay_lr=3e-5,
+            lr_decay_tail_steps=bad,
+        )
+
+
+def test_cosine_with_linear_tail_to_zero(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("Nanotron builder imports FlashAttention, which initializes CUDA")
+    from nanotron.helpers import lr_scheduler_builder
+
+    monkeypatch.setattr("nanotron.helpers.log_rank", lambda *args, **kwargs: None)
+
+    args = LRSchedulerArgs(
+        learning_rate=3e-4,
+        lr_warmup_steps=2000,
+        lr_warmup_style="linear",
+        lr_decay_style="cosine",
+        min_decay_lr=3e-5,
+        lr_decay_tail_steps=2000,
+    )
+    opt = NamedOptimizer(
+        [{"named_params": [("a", torch.nn.Parameter(torch.zeros(1)))], "lr": 3e-4}],
+        torch.optim.AdamW,
+    )
+    sched = lr_scheduler_builder(opt, args, total_training_steps=19000)
+    lr_fn = sched.lr_lambdas[0]
+    assert lr_fn(0) == pytest.approx(0.0)
+    assert lr_fn(2000) == pytest.approx(1.0)
+    assert lr_fn(9500) == pytest.approx(0.55)
+    assert lr_fn(17000) == pytest.approx(0.1)
+    assert lr_fn(18000) == pytest.approx(0.05)
+    assert lr_fn(19000) == pytest.approx(0.0)
+    assert lr_fn(19500) == pytest.approx(0.0)
+
+    # Resume across the cosine -> linear-tail boundary.
+    sched.last_epoch = 16999
+    state = sched.state_dict()
+    opt2 = NamedOptimizer(
+        [{"named_params": [("a", torch.nn.Parameter(torch.zeros(1)))], "lr": 3e-4}],
+        torch.optim.AdamW,
+    )
+    sched2 = lr_scheduler_builder(opt2, args, total_training_steps=19000)
+    sched2.load_state_dict(state)
+    for _ in range(1001):
+        sched2.step()
+    assert opt2.param_groups[0]["lr"] == pytest.approx(1.5e-5, rel=1e-6)
+    for _ in range(1000):
+        sched2.step()
+    assert opt2.param_groups[0]["lr"] == pytest.approx(0.0, abs=1e-12)
