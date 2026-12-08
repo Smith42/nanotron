@@ -392,8 +392,9 @@ def extract_parallel_ranks_from_shard_path(
         # TODO(xrsrke): use the same pattern as weight checkpoints
         # in weight checkpoints, we do pp-rank-.... but here we only do pp-...
         # TODO(xrsrke): don't hardcode this
-        pattern = r"optimizer_pp-(\d+)-of-\d+_dp-(\d+)-of-\d+_tp-(\d+)-of-\d+\.pt"
+        pattern = r"optimizer_pp-(\d+)-of-\d+_dp-(\d+)-of-\d+_tp-(\d+)-of-\d+(?:_exp-\d+-of-\d+)?\.pt"
         match = re.search(pattern, str(shard_path))
+        assert match is not None, f"Could not parse ZeRO-1 parallel ranks from {shard_path}"
         pp_rank, dp_rank, tp_rank = match.groups()
         return int(pp_rank), int(dp_rank), int(tp_rank)
     else:
@@ -414,9 +415,11 @@ def merge_dp_shard_in_zero1_optimizer(
     assert (
         optimizer_config["configs"]["param_name_to_dp_rank_offsets"] is not None
     ), "param_name_to_dp_rank_offsets is required"
+    assert shard_paths, "No ZeRO-1 optimizer shard files found"
 
     checkpoint_pp_size = optimizer_config["parallelism"]["pp_size"]
     checkpoint_tp_size = optimizer_config["parallelism"]["tp_size"]
+    checkpoint_dp_size = int(optimizer_config["parallelism"]["dp_size"])
 
     ckp_sharded_optim_states = {}
     for shard_path in shard_paths:
@@ -424,7 +427,6 @@ def merge_dp_shard_in_zero1_optimizer(
         ckp_sharded_optim_states[(pp_rank, dp_rank, tp_rank)] = torch.load(shard_path, map_location=map_location)
 
     param_name_to_dp_rank_offsets = optimizer_config["configs"]["param_name_to_dp_rank_offsets"]
-    optimizer_state_names = ckp_sharded_optim_states[(0, 0, 0)]["state"][0].keys()
 
     def get_numel_of_unsharded_dp_param(param_name):
         dp_offsets = param_name_to_dp_rank_offsets[param_name]
@@ -434,7 +436,6 @@ def merge_dp_shard_in_zero1_optimizer(
         offset_start, offset_end = map(int, offset)
         buffer[offset_start:offset_end] = value
 
-    param_names = sorted(model.state_dict().keys(), key=lambda x: x)
     ckp_merged_dp_shards_optim_states = {}
     for pp_rank, tp_rank in tqdm(
         list(itertools.product(range(int(checkpoint_pp_size)), range(int(checkpoint_tp_size)))),
@@ -442,49 +443,66 @@ def merge_dp_shard_in_zero1_optimizer(
         desc="Merging ZeRO-1's shards across data parallel dimension",
     ):
         # NOTE: filter only the shards that correspond to the current pp_rank and tp_rank
-        filtered_ckp_sharded_optim_states = {}
-        for (pp, dp, tp), ckp_optim_state in ckp_sharded_optim_states.items():
-            if pp == pp_rank and tp == tp_rank:
-                filtered_ckp_sharded_optim_states[dp] = ckp_optim_state
+        filtered_ckp_sharded_optim_states = {
+            dp: ckp_optim_state
+            for (pp, dp, tp), ckp_optim_state in ckp_sharded_optim_states.items()
+            if pp == pp_rank and tp == tp_rank
+        }
+        assert len(filtered_ckp_sharded_optim_states) == checkpoint_dp_size, (
+            f"Expected {checkpoint_dp_size} DP shards for (pp={pp_rank}, tp={tp_rank}), "
+            f"got {sorted(filtered_ckp_sharded_optim_states)}"
+        )
 
-        # NOTE: now merge the shards across data parallel dimension
-        # for each parameter, we need to merge all shards across data parallel dimension
-        merged_dp_shards_optim_states = {}
+        # DP rank 0 owns a non-empty slice of every trainable parameter (since numel >= 1).
+        dp0_state = filtered_ckp_sharded_optim_states[0]
+        dp_name_to_idx = {
+            dp: {name: idx for idx, name in st["names"].items()}
+            for dp, st in filtered_ckp_sharded_optim_states.items()
+        }
 
-        merged_dp_shards_optim_states["state"] = {}
+        merged_dp_shards_optim_states = {"state": {}}
+        with torch.no_grad():
+            if dp0_state["state"]:
+                first_param_state = next(iter(dp0_state["state"].values()))
+                optimizer_state_names = [k for k in first_param_state.keys() if k != "step"]
+                for optim_state_index, param_name in dp0_state["names"].items():
+                    unshard_dp_size = get_numel_of_unsharded_dp_param(param_name)
+                    dp0_param_state = dp0_state["state"][optim_state_index]
+                    merged_param_state = {}
+                    for state_name in optimizer_state_names:
+                        sample = dp0_param_state[state_name]
+                        unsharded_dp_buffer = torch.zeros(unshard_dp_size, dtype=sample.dtype, device=sample.device)
+                        for dp_rank, ckp_optim_state in filtered_ckp_sharded_optim_states.items():
+                            ckp_offset = param_name_to_dp_rank_offsets[param_name].get(str(dp_rank))
+                            if ckp_offset is None:
+                                continue
+                            dp_idx = dp_name_to_idx[dp_rank][param_name]
+                            assign_shard_to_buffer(
+                                unsharded_dp_buffer, ckp_offset, ckp_optim_state["state"][dp_idx][state_name]
+                            )
+                        merged_param_state[state_name] = unsharded_dp_buffer
+                    if "step" in dp0_param_state:
+                        merged_param_state["step"] = dp0_param_state["step"]
+                    merged_dp_shards_optim_states["state"][optim_state_index] = merged_param_state
 
-        for param_name in param_names:
-            unshard_dp_size = get_numel_of_unsharded_dp_param(param_name)
-            optim_state_index = find_optim_index_from_param_name(
-                param_name=param_name,
-                ckp_sharded_optim_states=ckp_sharded_optim_states,
-                is_zero1=True,
-            )
-            merged_dp_shards_optim_states["state"][optim_state_index] = {}
-            for state_name in optimizer_state_names:
-                unsharded_dp_buffer = torch.zeros(unshard_dp_size, device="cuda")
-                # NOTE: now merge all the params across data parallel dimension
-                for dp_rank, ckp_optim_state in filtered_ckp_sharded_optim_states.items():
-                    # NOTE: extract the optimizer state of the current parameter
-                    ckp_optim_state = ckp_optim_state["state"][optim_state_index]
-                    ckp_offset = param_name_to_dp_rank_offsets[param_name][str(dp_rank)]
-                    assign_shard_to_buffer(unsharded_dp_buffer, ckp_offset, ckp_optim_state[state_name])
-
-                # NOTE: in optimizer states, the "state" use an index to represent the parameter
-                # not the parameter name
-                merged_dp_shards_optim_states["state"][optim_state_index][state_name] = unsharded_dp_buffer
-                # NOTE: each dp shard has the same step
-                merged_dp_shards_optim_states["state"][optim_state_index]["step"] = ckp_optim_state["step"]
+            if "gradient_accumulator" in dp0_state:
+                merged_ga = {}
+                for param_name, sample in dp0_state["gradient_accumulator"].items():
+                    unshard_dp_size = get_numel_of_unsharded_dp_param(param_name)
+                    unsharded_dp_buffer = torch.zeros(unshard_dp_size, dtype=sample.dtype, device=sample.device)
+                    for dp_rank, ckp_optim_state in filtered_ckp_sharded_optim_states.items():
+                        ckp_offset = param_name_to_dp_rank_offsets[param_name].get(str(dp_rank))
+                        if ckp_offset is None:
+                            continue
+                        assign_shard_to_buffer(
+                            unsharded_dp_buffer, ckp_offset, ckp_optim_state["gradient_accumulator"][param_name]
+                        )
+                    merged_ga[param_name] = unsharded_dp_buffer
+                merged_dp_shards_optim_states["gradient_accumulator"] = merged_ga
 
         ckp_merged_dp_shards_optim_states[(pp_rank, tp_rank)] = merged_dp_shards_optim_states
-        # NOTE: each dp shard has the same names, and param_groups since it's the same tp shard
-        # the 0 in (pp_rank, 0, tp_rank) is the dp_rank
-        ckp_merged_dp_shards_optim_states[(pp_rank, tp_rank)]["names"] = ckp_sharded_optim_states[
-            (pp_rank, 0, tp_rank)
-        ]["names"]
-        ckp_merged_dp_shards_optim_states[(pp_rank, tp_rank)]["param_groups"] = ckp_sharded_optim_states[
-            (pp_rank, 0, tp_rank)
-        ]["param_groups"]
+        ckp_merged_dp_shards_optim_states[(pp_rank, tp_rank)]["names"] = dp0_state["names"]
+        ckp_merged_dp_shards_optim_states[(pp_rank, tp_rank)]["param_groups"] = dp0_state["param_groups"]
 
     assert len(ckp_merged_dp_shards_optim_states) == int(checkpoint_pp_size) * int(
         checkpoint_tp_size

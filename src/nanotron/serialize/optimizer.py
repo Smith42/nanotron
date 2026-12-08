@@ -164,9 +164,19 @@ def load_optimizer(
     ckp_dp_size = ckp_optimizer_config["parallelism"]["dp_size"]
     ckpt_expert_parallel_size = ckp_optimizer_config["parallelism"]["expert_parallel_size"]
 
-    if int(ckp_tp_size) != int(parallel_context.tp_pg.size()) or int(ckp_pp_size) != int(
+    ckp_optim_type = ckp_optimizer_config["type"]
+    tp_or_pp_changed = int(ckp_tp_size) != int(parallel_context.tp_pg.size()) or int(ckp_pp_size) != int(
         parallel_context.pp_pg.size()
-    ):
+    )
+    dp_changed_zero1 = ckp_optim_type == ZeroDistributedOptimizer.__name__ and int(ckp_dp_size) != int(
+        parallel_context.dp_pg.size()
+    )
+    zero1_shard_glob = (
+        f"{ObjectType.OPTIMIZER.value}_pp-*-of-{ckp_pp_size}_dp-*-of-{ckp_dp_size}"
+        f"_tp-*-of-{ckp_tp_size}_exp-*-of-{ckpt_expert_parallel_size}.pt"
+    )
+
+    if tp_or_pp_changed:
         if int(ckp_pp_size) != int(parallel_context.pp_pg.size()):
             warnings.warn(
                 "You are resuming in a different PP size, so optimizer states need to be checked. Feel free to open a PR if you work on this!"
@@ -181,16 +191,10 @@ def load_optimizer(
         def get_checkpoint_state_metadata(param_name: str, pp_rank: int, tp_rank: int) -> TensorMetadata:
             return param_shard_metadata[param_name.replace("module.", "")][(str(pp_rank), str(tp_rank))]
 
-        ckp_optim_type = ckp_optimizer_config["type"]
-
         if ckp_optim_type == ZeroDistributedOptimizer.__name__:
             # NOTE: if the checkpoint is from a Zero-1 optimizer, then we need to merge the shards
             # across data parallel dimension, before merging the shards across tensor parallel dimension
-            shard_paths = list(
-                root_folder.glob(
-                    f"{ObjectType.OPTIMIZER.value}_pp-*-of-{ckp_pp_size}_dp-*-of-{ckp_dp_size}_tp-*-of-{ckp_tp_size}-exp-*-of-{ckpt_expert_parallel_size}.pt"
-                )
-            )
+            shard_paths = sorted(root_folder.glob(zero1_shard_glob))
             ckp_sharded_optim_states = merge_dp_shard_in_zero1_optimizer(
                 model, ckp_optimizer_config, shard_paths, parallel_context, map_location
             )
@@ -315,9 +319,10 @@ def load_optimizer(
 
             if ckp_optim_type == ZeroDistributedOptimizer.__name__:
                 # NOTE: flatten the optimizer states
-                new_optim_state_dict["state"][param_index][state_key] = new_optim_state_dict["state"][param_index][
-                    state_key
-                ].flatten()
+                for state_key in OPTIMIZER_STATE_NAMES:
+                    new_optim_state_dict["state"][param_index][state_key] = new_optim_state_dict["state"][param_index][
+                        state_key
+                    ].flatten()
 
             # NOTE: a bit awkward, but while we're already reading this (pp,tp) shard for whatever state_key,
             # try to get the step value as well.
@@ -329,6 +334,14 @@ def load_optimizer(
 
         new_optim_state_dict["names"] = new_optim_state_param_names
         state_dict = new_optim_state_dict
+    elif dp_changed_zero1:
+        shard_paths = sorted(root_folder.glob(zero1_shard_glob))
+        ckp_sharded_optim_states = merge_dp_shard_in_zero1_optimizer(
+            model, ckp_optimizer_config, shard_paths, parallel_context, map_location
+        )
+        state_dict = ckp_sharded_optim_states[
+            (dist.get_rank(parallel_context.pp_pg), dist.get_rank(parallel_context.tp_pg))
+        ]
     else:
         # TODO @thomasw21: Load optimizer type and check that it's compatible otherwise we might be be loading something else completely
         state_dict = torch.load(
@@ -343,16 +356,49 @@ def load_optimizer(
         if int(ckp_tp_size) != parallel_context.tp_pg.size() or int(ckp_dp_size) != parallel_context.dp_pg.size():
             # NOTE: if the optimizer is ZeRO-1, now we shard the optimizer states across data parallel dimension
             current_dp_rank = dist.get_rank(parallel_context.dp_pg)
-            OPTIMIZER_STATE_NAMES = state_dict["state"][0].keys() - ["step"]
-            for param_index in state_dict["state"]:
-                param_name = [name for idx, name in state_dict["names"].items() if idx == param_index][0]
-                for state_name in OPTIMIZER_STATE_NAMES:
-                    sliced_tensor = get_sliced_tensor(
-                        param=state_dict["state"][param_index][state_name],
-                        start_offset=optimizer.param_name_to_dp_rank_offsets[param_name][current_dp_rank][0],
-                        end_offset=optimizer.param_name_to_dp_rank_offsets[param_name][current_dp_rank][1],
-                    )
-                    state_dict["state"][param_index][state_name] = sliced_tensor
+            if "gradient_accumulator" in state_dict and not tp_or_pp_changed:
+                state_dict["gradient_accumulator"] = {
+                    name: tensor.view(-1)[slice(*optimizer.param_name_to_dp_rank_offsets[name][current_dp_rank])].clone()
+                    for name, tensor in state_dict["gradient_accumulator"].items()
+                    if current_dp_rank in optimizer.param_name_to_dp_rank_offsets[name]
+                }
+            if state_dict["state"]:
+                first_state = next(iter(state_dict["state"].values()))
+                OPTIMIZER_STATE_NAMES = first_state.keys() - {"step"}
+                if not tp_or_pp_changed:
+                    new_state, new_names, new_param_groups = {}, {}, []
+                    for pg in state_dict["param_groups"]:
+                        new_params = []
+                        for old_idx in pg["params"]:
+                            param_name = state_dict["names"][old_idx]
+                            offsets = optimizer.param_name_to_dp_rank_offsets[param_name].get(current_dp_rank)
+                            if offsets is None:
+                                continue
+                            new_idx = len(new_names)
+                            new_params.append(new_idx)
+                            new_names[new_idx] = param_name
+                            param_state = state_dict["state"][old_idx]
+                            sliced = {
+                                k: param_state[k].view(-1)[offsets[0] : offsets[1]].clone()
+                                for k in OPTIMIZER_STATE_NAMES
+                            }
+                            if "step" in param_state:
+                                sliced["step"] = param_state["step"]
+                            new_state[new_idx] = sliced
+                        new_param_groups.append({**pg, "params": new_params})
+                    state_dict["state"] = new_state
+                    state_dict["names"] = new_names
+                    state_dict["param_groups"] = new_param_groups
+                else:
+                    for param_index in state_dict["state"]:
+                        param_name = state_dict["names"][param_index]
+                        for state_name in OPTIMIZER_STATE_NAMES:
+                            sliced_tensor = get_sliced_tensor(
+                                param=state_dict["state"][param_index][state_name],
+                                start_offset=optimizer.param_name_to_dp_rank_offsets[param_name][current_dp_rank][0],
+                                end_offset=optimizer.param_name_to_dp_rank_offsets[param_name][current_dp_rank][1],
+                            )
+                            state_dict["state"][param_index][state_name] = sliced_tensor
 
     optimizer.load_state_dict(state_dict, map_location=map_location)
 
@@ -365,7 +411,19 @@ def load_lr_scheduler(
 ):
     root_folder = root_folder / "lr_scheduler"
 
-    state_dict = torch.load(root_folder / lr_scheduler_filename(parallel_context, is_zero))
+    path = root_folder / lr_scheduler_filename(parallel_context, is_zero)
+    if not path.exists() and is_zero is True:
+        pattern = (
+            f"{ObjectType.LR_SCHEDULER.value}"
+            f"_pp-{dist.get_rank(parallel_context.pp_pg)}-of-{parallel_context.pp_pg.size()}"
+            f"_dp-0-of-*"
+            f"_tp-{dist.get_rank(parallel_context.tp_pg)}-of-{parallel_context.tp_pg.size()}"
+            f"_exp-{dist.get_rank(parallel_context.ep_pg)}-of-{parallel_context.expert_parallel_size}.pt"
+        )
+        matches = sorted(root_folder.glob(pattern))
+        if matches:
+            path = matches[0]
+    state_dict = torch.load(path)
     lr_scheduler.load_state_dict(state_dict)
     # Scheduler construction resets optimizer LRs; restore them without advancing the clock.
     for group, lr in zip(lr_scheduler.optimizer.param_groups, lr_scheduler.get_last_lr()):

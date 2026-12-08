@@ -249,6 +249,7 @@ class DistributedTrainer:
             )
 
         # Define iteration start state
+        self.jet_noise_frac = 0.0
         self.rng_restored = False
         if self.init_checkpoint_path is not None and self.config.checkpoints.load_lr_scheduler:
             checkpoint_metadata = load_meta(
@@ -650,7 +651,8 @@ class DistributedTrainer:
 
                 # astropt3 jetformer: anneal the flow-noise curriculum over the run
                 if hasattr(self.unwrapped_model, "set_jet_noise_frac"):
-                    self.unwrapped_model.set_jet_noise_frac(self.iteration_step / self.config.tokens.train_steps)
+                    self.jet_noise_frac = self.iteration_step / self.config.tokens.train_steps
+                    self.unwrapped_model.set_jet_noise_frac(self.jet_noise_frac)
 
                 # Training step
                 outputs, loss_avg, z_loss_avg, tbi_logs = self.training_step(dataloader=self.current_dataloader)
@@ -955,6 +957,7 @@ class DistributedTrainer:
         if isinstance(self.model_config, AstroPT3Config):
             metrics = reduce_loss_metrics(outputs, self.model_config.modality_names(), self.parallel_context.dp_pg)
             basic_log_entries.extend(LogItem(key, value, "human_format") for key, value in metrics.items())
+            basic_log_entries.append(LogItem("noise/fraction", self.jet_noise_frac, "human_format"))
         elif outputs and isinstance(outputs[0], dict):
             for key in sorted(outputs[0]):
                 if key.endswith("_loss") and key not in ("z_loss",) and isinstance(outputs[0][key], torch.Tensor):
