@@ -7,6 +7,7 @@ from torch import nn
 from nanotron import distributed as dist
 from nanotron import trainer as trainer_mod
 from nanotron.config import ParallelismArgs, RandomInit, TensorParallelLinearMode
+from nanotron.parallel import tied_parameters as tied_params_mod
 from nanotron.parallel.parameters import NanotronParameter
 
 
@@ -79,3 +80,34 @@ def test_random_init_broadcasts_tied_params_from_rank_zero(monkeypatch):
     assert ("all_reduce", "dp_pg", dist.ReduceOp.AVG) in calls
     assert ("broadcast", "tp_pg_1", 2) in calls
     assert not any(kind == "all_reduce" and grp == "tp_pg_1" for kind, grp, _ in calls)
+
+
+def test_sync_tied_weights_gradients_splits_mixed_dtypes(monkeypatch):
+    model = nn.Module()
+    bf16_param = NanotronParameter(torch.zeros(4, dtype=torch.bfloat16))
+    fp32_param = NanotronParameter(torch.zeros(4, dtype=torch.float32))
+    bf16_param.mark_as_tied(name="norm", global_ranks=(0, 1), reduce_op=dist.ReduceOp.AVG, root_module=model)
+    fp32_param.mark_as_tied(name="router", global_ranks=(0, 1), reduce_op=dist.ReduceOp.AVG, root_module=model)
+    bf16_param.grad = torch.ones_like(bf16_param)
+    fp32_param.grad = torch.ones_like(fp32_param)
+    model.register_parameter("norm", bf16_param)
+    model.register_parameter("router", fp32_param)
+
+    calls = []
+    monkeypatch.setattr(
+        tied_params_mod.dist,
+        "all_reduce_coalesced",
+        lambda tensors, op, group: calls.append((group, op, [t.dtype for t in tensors])),
+    )
+    monkeypatch.setattr(tied_params_mod, "log_rank", lambda *args, **kwargs: None)
+
+    parallel_context = SimpleNamespace(
+        world_pg=SimpleNamespace(size=lambda: 2),
+        world_ranks_to_pg={(0, 1): "tp_pg"},
+    )
+    tied_params_mod.sync_tied_weights_gradients(model, parallel_context, grad_accumulator=None)
+
+    assert calls == [
+        ("tp_pg", dist.ReduceOp.AVG, [torch.bfloat16]),
+        ("tp_pg", dist.ReduceOp.AVG, [torch.float32]),
+    ]

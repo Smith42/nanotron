@@ -157,11 +157,11 @@ def sync_tied_weights_gradients(
             group=parallel_context.world_ranks_to_pg[group_ranks],
             rank=0,
         )
-        key = (group_ranks, tied_info.reduce_op)
+        key = (group_ranks, tied_info.reduce_op, tied_grad.dtype)
         if key in group_ranks_and_reduce_op_to_tensors_to_reduce:
-            group_ranks_and_reduce_op_to_tensors_to_reduce[(group_ranks, tied_info.reduce_op)].append(tied_grad)
+            group_ranks_and_reduce_op_to_tensors_to_reduce[key].append(tied_grad)
         else:
-            group_ranks_and_reduce_op_to_tensors_to_reduce[(group_ranks, tied_info.reduce_op)] = [tied_grad]
+            group_ranks_and_reduce_op_to_tensors_to_reduce[key] = [tied_grad]
 
-    for (group_ranks, reduce_op), tensors in group_ranks_and_reduce_op_to_tensors_to_reduce.items():
+    for (group_ranks, reduce_op, _), tensors in group_ranks_and_reduce_op_to_tensors_to_reduce.items():
         dist.all_reduce_coalesced(tensors=tensors, op=reduce_op, group=parallel_context.world_ranks_to_pg[group_ranks])
