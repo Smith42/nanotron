@@ -1269,16 +1269,18 @@ class DistributedTrainer:
                 for _, param in sorted(model.named_parameters(), key=lambda x: x[0]):
                     dist.all_reduce(param, op=dist.ReduceOp.AVG, group=self.parallel_context.dp_pg)
 
-                # sync tied params across tied groups
-                for (_, group_ranks), param in sorted(
-                    get_tied_id_to_param(
-                        parameters=model.parameters(),
-                        root_module=unwrapped_model,
-                    ).items(),
-                    key=lambda x: x[0],
-                ):
-                    group = self.parallel_context.world_ranks_to_pg[group_ranks]
-                    dist.all_reduce(param, op=dist.ReduceOp.AVG, group=group)
+                # sync tied params across tied groups (broadcast from rank 0 rather than
+                # averaging independently seeded draws across TP, which shrinks init std by 1/sqrt(TP))
+                with torch.no_grad():
+                    for (_, group_ranks), param in sorted(
+                        get_tied_id_to_param(
+                            parameters=model.parameters(),
+                            root_module=unwrapped_model,
+                        ).items(),
+                        key=lambda x: x[0],
+                    ):
+                        group = self.parallel_context.world_ranks_to_pg[group_ranks]
+                        dist.broadcast(param, src=group_ranks[0], group=group)
             else:
                 raise ValueError(f"Unsupported {self.config.model.init_method}")
 
@@ -1589,9 +1591,9 @@ def mark_unsharded_params_as_tied_across_tp(
             ]
 
             if parallel_config is None or parallel_config.tp_mode is TensorParallelLinearMode.ALL_REDUCE:
-                # We add `reduce_op=None` in order to signal that the weight are synced by design without needing to reduce
-                # when TP=2 we have LN that is duplicated across TP, so by design it's tied
-                reduce_op = None
+                # Replicated params under ALL_REDUCE still drift across TP ranks over multi-step
+                # training due to nondeterministic attention/scatter backwards; average grads when TP > 1.
+                reduce_op = dist.ReduceOp.AVG if parallel_context.tp_pg.size() > 1 else None
             else:
                 reduce_op = dist.ReduceOp.SUM
 

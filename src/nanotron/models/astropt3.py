@@ -23,9 +23,10 @@ Parallelism contract (see astro/EXPERIMENTS.md Part I):
   encoders/decoders/pos-embedders are tiny layers kept **replicated**
   across TP ranks: they are plain ``nn.Linear``/``nn.Embedding`` modules, so
   ``mark_unsharded_params_as_tied_across_tp`` ties them across the TP group
-  (grads identical by design under ALL_REDUCE because every TP rank sees the
-  same inputs and the same replicated hidden states). ``tp_mode`` is asserted
-  to be ALL_REDUCE: REDUCE_SCATTER shards the hidden stream over the sequence
+  (averaging gradients across TP with ``ReduceOp.AVG`` when ``TP > 1`` so
+  nondeterministic GPU backwards cannot drift weights across ranks, and
+  ``reduce_op=None`` at ``TP = 1``). ``tp_mode`` is asserted to be
+  ALL_REDUCE: REDUCE_SCATTER shards the hidden stream over the sequence
   which breaks the replication argument (revisit if throughput demands).
 - Sequence packing: ``position_ids`` restart at 0 per object and pads sit at
   position 0; ``cu_seqlens`` gives each object its own attention segment and
