@@ -24,6 +24,8 @@ class ParallelismArgs:
         tp_mode: TP mode to use between "all_reduce" and "reduce_scatter": all_reduce is normal, reduce_scatter activate sequence parallelism
         tp_linear_async_communication: Whether to use async communication in TP linear layers
         recompute_layer: Whether to recompute each Transformer layer to save memory.
+        recompute_num_layers: Optional count of leading Transformer layers to recompute (overrides recompute_layer when set).
+        recompute_flows: Optional override for flow-coupling checkpointing (defaults to recompute_layer when None).
     """
 
     dp: int
@@ -33,6 +35,8 @@ class ParallelismArgs:
     tp_mode: Optional[TensorParallelLinearMode] = None
     tp_linear_async_communication: Optional[bool] = None
     recompute_layer: bool = False
+    recompute_num_layers: Optional[int] = None
+    recompute_flows: Optional[bool] = None
     tp_recompute_allgather: bool = True
 
     expert_parallel_size: int = 1
@@ -51,3 +55,16 @@ class ParallelismArgs:
             self.pp_engine = cast_str_to_pipeline_engine(self.pp_engine)
         if isinstance(self.tp_mode, str):
             self.tp_mode = TensorParallelLinearMode[self.tp_mode.upper()]
+        if self.recompute_num_layers is not None and (
+            isinstance(self.recompute_num_layers, bool) or self.recompute_num_layers < 0
+        ):
+            raise ValueError(f"recompute_num_layers must be a non-negative integer, got {self.recompute_num_layers!r}")
+
+    def should_recompute_layer(self, layer_idx: int) -> bool:
+        if self.recompute_num_layers is not None:
+            return layer_idx < self.recompute_num_layers
+        return self.recompute_layer
+
+    @property
+    def should_recompute_flows(self) -> bool:
+        return self.recompute_layer if self.recompute_flows is None else self.recompute_flows

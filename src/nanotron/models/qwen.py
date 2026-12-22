@@ -330,6 +330,14 @@ class Qwen2Attention(LogMixin, nn.Module):
         return attn_output.reshape(-1, self.local_num_heads * self.head_dim)  # [b*s, num_heads*head_dim]
 
 
+def _swiglu_impl(merged_states: torch.Tensor) -> torch.Tensor:
+    gate_states, up_states = torch.split(merged_states, merged_states.shape[-1] // 2, dim=-1)
+    return torch.nn.functional.silu(gate_states) * up_states
+
+
+_fused_swiglu = torch.compile(_swiglu_impl)
+
+
 class Qwen2MLP(nn.Module):
     def __init__(
         self,
@@ -374,14 +382,18 @@ class Qwen2MLP(nn.Module):
 
         # Define activation function (silu followed by multiplication)
         self.act = ACT2FN[config.hidden_act]
+        self._use_fused_swiglu = config.hidden_act in ("silu", "swish")
 
     def forward(self, hidden_states):
         # Apply gate_up_proj to get gate and up projections
         merged_states = self.gate_up_proj(hidden_states)
 
         # Apply activation function (SiLU and Mul)
-        gate_states, up_states = torch.split(merged_states, merged_states.shape[-1] // 2, dim=-1)
-        hidden_states = self.act(gate_states) * up_states
+        if self._use_fused_swiglu and merged_states.is_cuda:
+            hidden_states = _fused_swiglu(merged_states)
+        else:
+            gate_states, up_states = torch.split(merged_states, merged_states.shape[-1] // 2, dim=-1)
+            hidden_states = self.act(gate_states) * up_states
 
         # Apply down projection
         hidden_states = self.down_proj(hidden_states)
@@ -455,7 +467,7 @@ class Qwen2MoELayer(nn.Module):
         )
 
         # Whether to recompute MoE layer during backward pass for memory efficiency
-        self.recompute_layer = parallel_config.recompute_layer
+        self.recompute_layer = parallel_config.should_recompute_layer(layer_idx)
 
         # Token dispatcher type - determines communication pattern
         self.token_dispatcher_type = getattr(config.moe_config, "token_dispatcher_type", "alltoall")
@@ -580,8 +592,6 @@ class Qwen2DecoderLayer(nn.Module):
         # Use fused RMSNorm if configured
         norm_class = TritonRMSNorm if config._fused_rms_norm else RMSNorm
         self.input_layernorm = norm_class(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = norm_class(config.hidden_size, eps=config.rms_norm_eps)
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.attn = Qwen2Attention(
             config=config,
             parallel_config=parallel_config,
@@ -609,7 +619,7 @@ class Qwen2DecoderLayer(nn.Module):
                 intermediate_size=config.intermediate_size,
             )
 
-        self.recompute_layer = parallel_config.recompute_layer
+        self.recompute_layer = parallel_config.should_recompute_layer(layer_idx)
 
     def _core_forward(
         self,

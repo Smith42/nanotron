@@ -273,3 +273,77 @@ def test_astropt3_for_training_and_model_forward_route_indices_and_cu_seqlens(mo
     )
     assert seen_cu == [cu]
     assert out["ok"] is captured[0]["modality_indices"]
+
+
+def test_selective_recompute_fused_rmsnorm_and_tied_sync_fast_path(monkeypatch):
+    import pytest
+    import nanotron.distributed as nt_dist
+    from nanotron.models.qwen import Qwen2DecoderLayer, _swiglu_impl
+    from nanotron.nn.layer_norm import LlamaRMSNorm, TritonRMSNorm
+    from nanotron.parallel.parameters import NanotronParameter
+    from nanotron.parallel import tied_parameters as tp_mod
+
+    monkeypatch.setattr(nt_dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(nt_dist, "get_global_rank", lambda group, group_rank: group_rank)
+    monkeypatch.setattr(nt_dist, "get_global_ranks", lambda group: (0,))
+
+    for bad in (-1, True):
+        with pytest.raises(ValueError, match="recompute_num_layers"):
+            ParallelismArgs(dp=1, pp=1, tp=1, recompute_num_layers=bad)
+
+    p_partial = ParallelismArgs(dp=1, pp=1, tp=1, recompute_layer=True, recompute_num_layers=2, recompute_flows=False)
+    assert [p_partial.should_recompute_layer(i) for i in range(4)] == [True, True, False, False]
+    assert p_partial.should_recompute_flows is False
+
+    cfg = AstroPT3Config(
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        jetformer_flow_steps=1,
+        jetformer_flow_hidden=16,
+        jetformer_flow_depth=1,
+        jetformer_flow_heads=2,
+        _fused_rms_norm=True,
+    )
+    emb = AstroPT3Embedding(tp_pg=_FakeTP(), config=cfg, parallel_config=p_partial)
+    assert all(not flow.checkpoint_couplings for flow in emb.flows.values())
+
+    layers = [Qwen2DecoderLayer(cfg, p_partial, _FakeTP(), _FakeTP(), layer_idx=i) for i in range(4)]
+    assert [layer.recompute_layer for layer in layers] == [True, True, False, False]
+    assert isinstance(layers[0].input_layernorm, TritonRMSNorm)
+    assert isinstance(layers[0].post_attention_layernorm, TritonRMSNorm)
+
+    # Plain TritonRMSNorm fast-path matches LlamaRMSNorm forward & backward on CPU.
+    torch.manual_seed(0)
+    x = torch.randn(4, 32, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    ref_norm = LlamaRMSNorm(32, eps=1e-6)
+    fast_norm = TritonRMSNorm(32, eps=1e-6)
+    with torch.no_grad():
+        fast_norm.weight.copy_(ref_norm.weight)
+    y_fast = fast_norm(x)
+    y_ref = ref_norm(x_ref)
+    torch.testing.assert_close(y_fast, y_ref, atol=1e-6, rtol=1e-6)
+    y_fast.square().mean().backward()
+    y_ref.square().mean().backward()
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(fast_norm.weight.grad, ref_norm.weight.grad, atol=1e-6, rtol=1e-6)
+
+    # SwiGLU helper matches eager split + silu * up.
+    merged = torch.randn(4, 128)
+    g, u = torch.split(merged, 64, dim=-1)
+    assert torch.equal(_swiglu_impl(merged), torch.nn.functional.silu(g) * u)
+
+    # sync_tied_weights_gradients fast-path skips module-tree traversal when reduce_op is None.
+    mod = torch.nn.Linear(4, 4, bias=False)
+    param = NanotronParameter(mod.weight)
+    param.mark_as_tied(name="weight", global_ranks=(0,), reduce_op=None, root_module=mod)
+    mod.weight = param
+    monkeypatch.setattr(
+        tp_mod,
+        "get_tied_id_to_param",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should skip when no tied param has reduce_op")),
+    )
+    tp_mod.sync_tied_weights_gradients(mod, parallel_context=None, grad_accumulator=None)
