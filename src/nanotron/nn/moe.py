@@ -158,7 +158,7 @@ class Qwen2MoELayer(nn.Module):
         # Create the expert MLPs
         self.experts = GroupedMLP(config, parallel_config)
         # Whether to recompute MoE layer during backward pass for memory efficiency
-        self.recompute_layer = parallel_config.recompute_layer
+        self.recompute_layer = parallel_config.should_recompute_layer(layer_idx)
 
     def _dispatch_tokens(
         self,

@@ -108,7 +108,7 @@ class AstroPT3Embedding(nn.Module):
         self.modality_plan = modality_plan(config.modalities)
         self.box_embedder, self.encoders, self.flows, self.pos_embeds = build_modality_inputs(
             config,
-            checkpoint_couplings=bool(parallel_config and parallel_config.recompute_layer),
+            checkpoint_couplings=bool(parallel_config and parallel_config.should_recompute_flows),
         )
         self.jetformer_noise_max = config.jetformer_noise_max
         self.jetformer_noise_min = config.jetformer_noise_min
@@ -355,8 +355,11 @@ class AstroPT3Loss(nn.Module):
         zero = loss.new_zeros(())
         sums = [*res["sums"], *(res["family_sums"][f].detach() if f in res["family_sums"] else zero for f in FAMILIES)]
         counts = [*res["counts"], *(res["family_counts"][f] for f in FAMILIES)]
-        # Pack counts in fp64 so a large global step does not round away targets.
-        loss_stats = torch.stack((torch.stack(sums), loss.new_tensor(counts, dtype=torch.float64)), dim=1)
+        # Pack counts in fp64 so a large global step does not round away targets; pin+async avoids a forward H2D sync.
+        counts_t = torch.tensor(counts, dtype=torch.float64, pin_memory=loss.is_cuda).to(
+            loss.device, non_blocking=True
+        )
+        loss_stats = torch.stack((torch.stack(sums), counts_t), dim=1)
         return {"loss": loss, "loss_stats": loss_stats}
 
 

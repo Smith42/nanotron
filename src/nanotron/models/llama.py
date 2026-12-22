@@ -737,7 +737,7 @@ class LlamaDecoderLayer(nn.Module):
         self.post_attention_layernorm = TritonRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = MLP(config=config, parallel_config=parallel_config, tp_pg=tp_pg)
 
-        self.recompute_layer = parallel_config.recompute_layer
+        self.recompute_layer = parallel_config.should_recompute_layer(layer_idx)
 
     def _core_forward(
         self,
