@@ -105,3 +105,171 @@ def test_astropt3_embedding_wires_recompute_layer_and_preserves_fp32_flow_inputs
         missing = [n for n, p in module.named_parameters() if p.requires_grad and p.grad is None]
         assert not missing, f"missing grads with absent photon_2d group: {missing}"
         assert all(torch.isfinite(p.grad).all() for p in module.parameters() if p.grad is not None)
+
+
+def test_astropt3_precomputed_indices_match_masks_and_avoid_nonzero(monkeypatch):
+    from copy import deepcopy
+    from torch.profiler import ProfilerActivity, profile
+
+    from astropt3.modalities import BOX_DIM, photon_group
+    import nanotron.distributed as nt_dist
+
+    monkeypatch.setattr(nt_dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(nt_dist, "get_global_rank", lambda group, group_rank: group_rank)
+    monkeypatch.setattr(nt_dist, "get_global_ranks", lambda group: (0,))
+    torch.manual_seed(7)
+    cfg = AstroPT3Config(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        jetformer_flow_steps=2,
+        jetformer_flow_hidden=16,
+        jetformer_flow_depth=1,
+        jetformer_flow_heads=2,
+        jetformer_noise_max=0.0,
+        jetformer_noise_min=0.0,
+    )
+    emb_idx = AstroPT3Embedding(
+        tp_pg=_FakeTP(), config=cfg, parallel_config=ParallelismArgs(dp=1, pp=1, tp=1, recompute_layer=False)
+    ).bfloat16().train()
+    # Non-zero flow output projections exercise full affine + backward math (including ragged spectra).
+    for flow in emb_idx.flows.values():
+        for block in flow.blocks:
+            torch.nn.init.normal_(block.out_proj.weight, std=0.05)
+    head_idx = AstroPT3ModalityHead(cfg).bfloat16().train()
+    loss_fn = AstroPT3Loss(cfg).train()
+    emb_mask = deepcopy(emb_idx)
+    head_mask = deepcopy(head_idx)
+
+    # Two packed rows with two unequal-length spectra spans (exercises ragged flow unpad) + photon_2d + absent scalars.
+    seq_len = 24
+    input_ids = torch.zeros(2, seq_len, dtype=torch.long)
+    position_ids = torch.zeros(2, seq_len, dtype=torch.long)
+    position_ids[0, :12] = torch.arange(12)
+    position_ids[0, 12:20] = torch.arange(8)
+    position_ids[1, :10] = torch.arange(10)
+    names = cfg.modality_names()
+    modality_values = {n: torch.empty(0, cfg.modality(n)["input_size"]) for n in names}
+    modality_positions = {
+        n: torch.empty(0, BOX_DIM) if photon_group(cfg.modality(n)) is not None else torch.empty(0, dtype=torch.long)
+        for n in names
+    }
+    modality_masks = {n: torch.zeros(2, seq_len, dtype=torch.bool) for n in names}
+    modality_masks["legacy_north_g"][0, 2:5] = True
+    modality_masks["legacy_north_r"][1, 2:5] = True
+    modality_masks["spectra"][0, 6:10] = True   # obj 1: length 4
+    modality_masks["spectra"][0, 14:16] = True  # obj 2: length 2 (ragged!)
+    modality_masks["Z"][0, 18:19] = True
+    for name in ("legacy_north_g", "legacy_north_r", "spectra", "Z"):
+        count = int(modality_masks[name].sum())
+        modality_values[name] = torch.randn(count, cfg.modality(name)["input_size"])
+        modality_positions[name] = (
+            torch.randn(count, BOX_DIM)
+            if photon_group(cfg.modality(name)) is not None
+            else torch.zeros(count, dtype=torch.long)
+        )
+    modality_indices = {n: m.reshape(-1).nonzero(as_tuple=True)[0] for n, m in modality_masks.items()}
+
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        emb_out = emb_idx(
+            input_ids, position_ids, modality_values, modality_positions, modality_indices=modality_indices
+        )
+        preds = head_idx(emb_out["input_embeds"], modality_indices=modality_indices)
+        loss_out = loss_fn(
+            modality_values, **preds, **{k: v for k, v in emb_out.items() if k.endswith(("_z", "_logdet"))}
+        )
+        loss_out["loss"].backward()
+
+    nonzero_calls = sum(e.count for e in prof.key_averages() if "nonzero" in e.key)
+    assert nonzero_calls == 0, f"expected 0 aten::nonzero calls on indexed path, got {nonzero_calls}"
+
+    ref_emb_out = emb_mask(input_ids, position_ids, modality_values, modality_positions, modality_masks=modality_masks)
+    ref_preds = head_mask(ref_emb_out["input_embeds"], modality_masks=modality_masks)
+    ref_loss_out = loss_fn(
+        modality_values, **ref_preds, **{k: v for k, v in ref_emb_out.items() if k.endswith(("_z", "_logdet"))}
+    )
+    ref_loss_out["loss"].backward()
+
+    assert torch.equal(emb_out["input_embeds"], ref_emb_out["input_embeds"])
+    for key in ref_preds:
+        assert torch.equal(preds[key], ref_preds[key]), key
+    assert torch.equal(loss_out["loss"], ref_loss_out["loss"])
+    assert torch.equal(loss_out["loss_stats"], ref_loss_out["loss_stats"])
+    for (n1, p1), (n2, p2) in zip(
+        [*emb_idx.named_parameters(), *head_idx.named_parameters()],
+        [*emb_mask.named_parameters(), *head_mask.named_parameters()],
+        strict=True,
+    ):
+        assert n1 == n2 and p1.grad is not None and p2.grad is not None
+        assert torch.equal(p1.grad, p2.grad), f"grad mismatch on {n1}"
+
+
+def test_astropt3_for_training_and_model_forward_route_indices_and_cu_seqlens(monkeypatch):
+    from types import SimpleNamespace
+
+    from nanotron.models import astropt3 as astropt3_mod
+    from nanotron.models.astropt3 import AstroPT3ForTraining, AstroPT3Model
+
+    cfg = AstroPT3Config(hidden_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)
+    names = cfg.modality_names()
+
+    # Verify AstroPT3ForTraining routes {m}_indices + cu_seqlens without masks, and falls back to {m}_mask.
+    captured = []
+    trainer_model = AstroPT3ForTraining.__new__(AstroPT3ForTraining)
+    trainer_model.config = cfg
+    trainer_model.model = lambda **kw: captured.append(kw) or {"pred": torch.zeros(1)}
+    trainer_model.loss = lambda **kw: kw
+
+    ids = torch.zeros((1, 8), dtype=torch.long)
+    pos = torch.arange(8, dtype=torch.long).unsqueeze(0)
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+    idx_batch = {
+        "input_ids": ids,
+        "position_ids": pos,
+        "cu_seqlens": cu,
+        **{f"{n}_values": torch.empty(0, cfg.modality(n)["input_size"]) for n in names},
+        **{f"{n}_positions": torch.empty(0, dtype=torch.long) for n in names},
+        **{f"{n}_indices": torch.empty(0, dtype=torch.long) for n in names},
+    }
+    AstroPT3ForTraining.forward(trainer_model, **idx_batch)
+    assert captured[-1]["modality_masks"] is None
+    assert set(captured[-1]["modality_indices"]) == set(names)
+    assert captured[-1]["cu_seqlens"] is cu
+
+    mask_batch = {
+        "input_ids": ids,
+        "position_ids": pos,
+        **{f"{n}_values": torch.empty(0, cfg.modality(n)["input_size"]) for n in names},
+        **{f"{n}_positions": torch.empty(0, dtype=torch.long) for n in names},
+        **{f"{n}_mask": torch.zeros((1, 8), dtype=torch.bool) for n in names},
+    }
+    AstroPT3ForTraining.forward(trainer_model, **mask_batch)
+    assert captured[-1]["modality_indices"] is None
+    assert set(captured[-1]["modality_masks"]) == set(names)
+    assert captured[-1]["cu_seqlens"] is None
+
+    # Verify AstroPT3Model skips _packed_cu_seqlens when cu_seqlens is precomputed.
+    monkeypatch.setattr(
+        astropt3_mod, "_packed_cu_seqlens", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected sync"))
+    )
+    seen_cu = []
+    inner = AstroPT3Model.__new__(AstroPT3Model)
+    inner.config = cfg
+    inner.jet_keys = set()
+    inner.token_position_embeddings = lambda **kw: {"input_embeds": torch.zeros(8, 32), "position_ids": kw["position_ids"]}
+    inner.decoder = [lambda **kw: seen_cu.append(kw["cu_seqlens"]) or kw]
+    inner.final_layer_norm = lambda input: {"hidden_states": input}
+    inner.modality_head = lambda **kw: {"ok": kw["modality_indices"]}
+    out = AstroPT3Model.forward(
+        inner,
+        input_ids=ids,
+        position_ids=pos,
+        modality_values={},
+        modality_positions={},
+        modality_indices=captured[0]["modality_indices"],
+        cu_seqlens=cu,
+    )
+    assert seen_cu == [cu]
+    assert out["ok"] is captured[0]["modality_indices"]

@@ -33,12 +33,13 @@ Parallelism contract (see astro/EXPERIMENTS.md Part I):
   FlashAttention2's 65,535-segment CUDA grid limit.
 
 Batch contract (built by ``astropt3.data.nanotron_loader``): flat dict of
-``input_ids`` [b,s], ``position_ids`` [b,s], and per modality ``{m}_values``
-[n_m, input_size], ``{m}_positions`` (long [n_m] or float [n_m, pos_dim]) and
-``{m}_mask`` bool [b,s], flattened in row-major (batch, time) order. A
-modality absent from a micro-batch ships zero-length tensors; its modules
-still participate in autograd (with zero gradient) so DDP never sees unused
-parameters.
+``input_ids`` [b,s], ``position_ids`` [b,s], optional ``cu_seqlens`` int32,
+and per modality ``{m}_values`` [n_m, input_size], ``{m}_positions`` (long
+[n_m] or float [n_m, pos_dim]) and ``{m}_indices`` int64 [n_m] (flat row-major
+token offsets in ``[0, b*s)``; legacy ``{m}_mask`` bool [b,s] still accepted
+as fallback). A modality absent from a micro-batch ships zero-length tensors;
+its modules still participate in autograd (with zero gradient) so DDP never
+sees unused parameters.
 """
 
 import os
@@ -133,7 +134,8 @@ class AstroPT3Embedding(nn.Module):
         position_ids: torch.Tensor,  # [batch_size, seq_length]
         modality_values: Dict[str, torch.Tensor],  # name -> [n_m, input_size]
         modality_positions: Dict[str, torch.Tensor],  # name -> [n_m] or [n_m, BOX_DIM]
-        modality_masks: Dict[str, torch.Tensor],  # name -> bool [batch_size, seq_length]
+        modality_masks: Optional[Dict[str, torch.Tensor]] = None,  # name -> bool [batch_size, seq_length]
+        modality_indices: Optional[Dict[str, torch.Tensor]] = None,  # name -> int64 [n_m]
     ):
         from astropt3.modalities import embed_modalities, noise_sigmas
 
@@ -151,6 +153,7 @@ class AstroPT3Embedding(nn.Module):
             modality_values,
             modality_masks,
             modality_positions,
+            modality_indices=modality_indices,
             pre_flow_scale=pre_flow_scale,
             latent_sigma=latent_sigma,
             add_noise=self._add_noise,
@@ -177,21 +180,46 @@ class AstroPT3ModalityHead(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,  # [batch_size*seq_length, hidden]
-        modality_masks: Dict[str, torch.Tensor],  # name -> bool [batch_size, seq_length]
+        modality_masks: Optional[Dict[str, torch.Tensor]] = None,  # name -> bool [batch_size, seq_length]
+        modality_indices: Optional[Dict[str, torch.Tensor]] = None,  # name -> int64 [n_m]
     ):
-        from astropt3.modalities import left_shift_mask
+        plan = self.modality_plan
+        if not plan.names:
+            return {}
+        if modality_indices is not None:
+            # Every modality token is preceded by <|begin_m|> or a prior patch in the same row, so flat idx - 1 == left_shift_mask.
+            pred_indices = {name: modality_indices[name] - 1 for name in plan.names}
+        elif modality_masks is not None:
+            from astropt3.modalities import left_shift_mask
 
-        # hidden_states are flattened row-major, matching the collator's
-        # concatenation order of modality_values — boolean indexing aligns
-        # predictions with targets without explicit indices.
+            pred_indices = {
+                name: left_shift_mask(modality_masks[name]).reshape(-1).nonzero(as_tuple=True)[0]
+                for name in plan.names
+            }
+        else:
+            raise ValueError("AstroPT3ModalityHead requires modality_indices or modality_masks")
+
+        ordered_names = [
+            *(name for members in plan.group_members.values() for name in members),
+            *plan.standalone_names,
+        ]
+        # Single gather across all disjoint modalities -> single index_add scatter in backward.
+        all_pred_idx = torch.cat([pred_indices[name] for name in ordered_names], dim=0)
+        gathered = hidden_states.index_select(0, all_pred_idx)
+
         out = {}
-        for group, members in self.modality_plan.group_members.items():
-            h_list = [hidden_states[left_shift_mask(modality_masks[name]).reshape(-1)] for name in members]
-            preds = self.decoders[group](torch.cat(h_list, dim=0)).split([h.shape[0] for h in h_list])
+        offset = 0
+        for group, members in plan.group_members.items():
+            group_lengths = [pred_indices[name].shape[0] for name in members]
+            group_total = sum(group_lengths)
+            preds = self.decoders[group](gathered[offset : offset + group_total]).split(group_lengths)
             for name, pred in zip(members, preds, strict=True):
                 out[f"{name}_pred"] = pred
-        for name in self.modality_plan.standalone_names:
-            out[f"{name}_pred"] = self.decoders[name](hidden_states[left_shift_mask(modality_masks[name]).reshape(-1)])
+            offset += group_total
+        for name in plan.standalone_names:
+            length = pred_indices[name].shape[0]
+            out[f"{name}_pred"] = self.decoders[name](gathered[offset : offset + length])
+            offset += length
         return out
 
 
@@ -333,19 +361,9 @@ def _packed_cu_seqlens(
     input_ids: torch.Tensor, position_ids: torch.Tensor, pad_token_id: Optional[int]
 ) -> torch.Tensor:
     """Segment boundaries for packed objects, collapsing contiguous pad runs per row."""
-    flat_pos = position_ids.view(-1)
-    starts = flat_pos == 0
-    if pad_token_id is not None:
-        is_pad = input_ids.view(-1) == pad_token_id
-        prev_pad = torch.zeros_like(is_pad)
-        prev_pad[1:] = is_pad[:-1]
-        if position_ids.ndim == 2 and position_ids.shape[1] > 0:
-            prev_pad[:: position_ids.shape[1]] = False  # cap pad segments at seq_len (FA2 max_seqlen)
-        starts = starts & ~(is_pad & prev_pad)
-    start_indices = torch.where(starts)[0].to(torch.int32)
-    return torch.cat(
-        [start_indices, torch.tensor([flat_pos.numel()], dtype=torch.int32, device=start_indices.device)]
-    )
+    from astropt3.modalities import packed_cu_seqlens
+
+    return packed_cu_seqlens(input_ids, position_ids, pad_token_id)
 
 
 class AstroPT3Model(nn.Module):
@@ -381,7 +399,14 @@ class AstroPT3Model(nn.Module):
                 "tp_pg": parallel_context.tp_pg,
                 "random_states": random_states,
             },
-            module_input_keys={"input_ids", "position_ids", "modality_values", "modality_positions", "modality_masks"},
+            module_input_keys={
+                "input_ids",
+                "position_ids",
+                "modality_values",
+                "modality_positions",
+                "modality_masks",
+                "modality_indices",
+            },
             module_output_keys={"input_embeds", "position_ids"} | self.jet_keys,
         )
 
@@ -416,7 +441,7 @@ class AstroPT3Model(nn.Module):
             p2p=self.p2p,
             module_builder=AstroPT3ModalityHead,
             module_kwargs={"config": config},
-            module_input_keys={"hidden_states", "modality_masks"},
+            module_input_keys={"hidden_states", "modality_masks", "modality_indices"},
             module_output_keys={f"{name}_pred" for name in config.modality_names()},
         )
 
@@ -426,7 +451,9 @@ class AstroPT3Model(nn.Module):
         position_ids: Union[torch.Tensor, TensorPointer],  # [batch_size, seq_length]
         modality_values: Dict[str, torch.Tensor],
         modality_positions: Dict[str, torch.Tensor],
-        modality_masks: Dict[str, torch.Tensor],
+        modality_masks: Optional[Dict[str, torch.Tensor]] = None,
+        modality_indices: Optional[Dict[str, torch.Tensor]] = None,
+        cu_seqlens: Optional[Union[torch.Tensor, TensorPointer]] = None,
     ):
         output = self.token_position_embeddings(
             input_ids=input_ids,
@@ -434,14 +461,14 @@ class AstroPT3Model(nn.Module):
             modality_values=modality_values,
             modality_positions=modality_positions,
             modality_masks=modality_masks,
+            modality_indices=modality_indices,
         )
 
         # Position restarts define packed-object boundaries; contiguous pad runs
         # collapse to one segment per row to avoid exceeding FA2's 65,535 grid limit.
-        cu_seqlens = None
         if isinstance(position_ids, TensorPointer):
             raise ValueError("AstroPT3 requires PP=1 tensor inputs")
-        if position_ids.numel() > 0:
+        if cu_seqlens is None and position_ids.numel() > 0:
             cu_seqlens = _packed_cu_seqlens(input_ids, position_ids, self.config.pad_token_id)
 
         decoder_states = {
@@ -454,7 +481,11 @@ class AstroPT3Model(nn.Module):
 
         hidden_states = self.final_layer_norm(input=decoder_states["hidden_states"])["hidden_states"]
 
-        predictions = self.modality_head(hidden_states=hidden_states, modality_masks=modality_masks)
+        predictions = self.modality_head(
+            hidden_states=hidden_states,
+            modality_masks=modality_masks,
+            modality_indices=modality_indices,
+        )
         # jetformer: forward the embedding block's clean z/logdet to the loss
         return {**predictions, **{k: output[k] for k in self.jet_keys}}
 
@@ -610,12 +641,15 @@ class AstroPT3ForTraining(NanotronModel, LoggingCollectorMixin):
         self,
         input_ids: Union[torch.Tensor, TensorPointer],  # [batch_size, seq_length]
         position_ids: Union[torch.Tensor, TensorPointer],  # [batch_size, seq_length]
-        **modality_tensors: Union[torch.Tensor, TensorPointer],  # {m}_values / {m}_positions / {m}_mask
+        **modality_tensors: Union[torch.Tensor, TensorPointer],  # {m}_values / {m}_positions / {m}_indices (or {m}_mask)
     ) -> Dict[str, Union[torch.Tensor, TensorPointer]]:
         names = cast(AstroPT3Config, self.config).modality_names()
         modality_values = {name: modality_tensors[f"{name}_values"] for name in names}
         modality_positions = {name: modality_tensors[f"{name}_positions"] for name in names}
-        modality_masks = {name: modality_tensors[f"{name}_mask"] for name in names}
+        has_indices = bool(names) and f"{names[0]}_indices" in modality_tensors
+        modality_indices = {name: modality_tensors[f"{name}_indices"] for name in names} if has_indices else None
+        modality_masks = None if has_indices else {name: modality_tensors[f"{name}_mask"] for name in names}
+        cu_seqlens = modality_tensors.get("cu_seqlens")
 
         predictions = self.model(
             input_ids=input_ids,
@@ -623,6 +657,8 @@ class AstroPT3ForTraining(NanotronModel, LoggingCollectorMixin):
             modality_values=modality_values,
             modality_positions=modality_positions,
             modality_masks=modality_masks,
+            modality_indices=modality_indices,
+            cu_seqlens=cu_seqlens,
         )
         return self.loss(modality_values=modality_values, **predictions)
 
