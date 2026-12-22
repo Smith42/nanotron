@@ -467,7 +467,7 @@ class Qwen2MoELayer(nn.Module):
         )
 
         # Whether to recompute MoE layer during backward pass for memory efficiency
-        self.recompute_layer = parallel_config.should_recompute_layer(layer_idx)
+        self.recompute_layer = parallel_config.recompute_layer
 
         # Token dispatcher type - determines communication pattern
         self.token_dispatcher_type = getattr(config.moe_config, "token_dispatcher_type", "alltoall")
@@ -592,6 +592,8 @@ class Qwen2DecoderLayer(nn.Module):
         # Use fused RMSNorm if configured
         norm_class = TritonRMSNorm if config._fused_rms_norm else RMSNorm
         self.input_layernorm = norm_class(config.hidden_size, eps=config.rms_norm_eps)
+        # Keep registered before attn so named_parameters() order matches existing optimizer checkpoints.
+        self.post_attention_layernorm = norm_class(config.hidden_size, eps=config.rms_norm_eps)
         self.attn = Qwen2Attention(
             config=config,
             parallel_config=parallel_config,
@@ -599,7 +601,6 @@ class Qwen2DecoderLayer(nn.Module):
             cp_pg=cp_pg,
             layer_idx=layer_idx,
         )
-        self.post_attention_layernorm = norm_class(config.hidden_size, eps=config.rms_norm_eps)
 
         # Use MoE layer if this layer is in the MoE layers list
         if config.moe_config and layer_idx in config.moe_config.layers:

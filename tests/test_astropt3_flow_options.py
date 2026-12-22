@@ -278,7 +278,9 @@ def test_astropt3_for_training_and_model_forward_route_indices_and_cu_seqlens(mo
 def test_selective_recompute_fused_rmsnorm_and_tied_sync_fast_path(monkeypatch):
     import pytest
     import nanotron.distributed as nt_dist
+    from nanotron.config.models_config import MoEConfig, Qwen2Config
     from nanotron.models.qwen import Qwen2DecoderLayer, _swiglu_impl
+    from nanotron.nn import moe as moe_mod
     from nanotron.nn.layer_norm import LlamaRMSNorm, TritonRMSNorm
     from nanotron.parallel.parameters import NanotronParameter
     from nanotron.parallel import tied_parameters as tp_mod
@@ -314,6 +316,26 @@ def test_selective_recompute_fused_rmsnorm_and_tied_sync_fast_path(monkeypatch):
     assert [layer.recompute_layer for layer in layers] == [True, True, False, False]
     assert isinstance(layers[0].input_layernorm, TritonRMSNorm)
     assert isinstance(layers[0].post_attention_layernorm, TritonRMSNorm)
+    assert [name for name, _ in layers[0].named_children()] == [
+        "input_layernorm",
+        "post_attention_layernorm",
+        "attn",
+        "mlp",
+    ]
+
+    # Live MoE layer (nanotron.nn.moe.Qwen2MoELayer) respects recompute_num_layers too.
+    monkeypatch.setattr(moe_mod, "_require_grouped_gemm", lambda: None)
+    monkeypatch.setattr(moe_mod, "Router", lambda *a, **k: torch.nn.Identity())
+    moe_cfg = Qwen2Config(
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        moe_config=MoEConfig(num_experts=2, top_k=1, moe_intermediate_size=16, layers=[0, 1, 2, 3]),
+    )
+    moe_layers = [Qwen2DecoderLayer(moe_cfg, p_partial, _FakeTP(), _FakeTP(), layer_idx=i) for i in range(4)]
+    assert [layer.mlp.recompute_layer for layer in moe_layers] == [True, True, False, False]
 
     # Plain TritonRMSNorm fast-path matches LlamaRMSNorm forward & backward on CPU.
     torch.manual_seed(0)
