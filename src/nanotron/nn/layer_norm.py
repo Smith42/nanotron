@@ -1,5 +1,5 @@
 import torch
-from flash_attn.ops.triton.layer_norm import layer_norm_fn
+import torch.nn.functional as F
 from torch import nn
 
 
@@ -7,6 +7,7 @@ class TritonLayerNorm(nn.LayerNorm):
     def forward(
         self, input, residual=None, dropout_p=0.0, prenorm=False, residual_in_fp32=False, return_dropout_mask=False
     ):
+        from flash_attn.ops.triton.layer_norm import layer_norm_fn
 
         return layer_norm_fn(
             input,
@@ -39,6 +40,17 @@ class TritonRMSNorm(nn.Module):
     def forward(
         self, input, residual=None, dropout_p=0.0, prenorm=False, residual_in_fp32=False, return_dropout_mask=False
     ):
+        if (
+            residual is None
+            and dropout_p == 0.0
+            and not prenorm
+            and not residual_in_fp32
+            and not return_dropout_mask
+            and self.weight.dtype == input.dtype
+        ):
+            return F.rms_norm(input, (self.weight.shape[0],), self.weight, self.eps)
+
+        from flash_attn.ops.triton.layer_norm import layer_norm_fn
 
         return layer_norm_fn(
             input,

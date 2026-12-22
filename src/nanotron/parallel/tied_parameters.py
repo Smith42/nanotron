@@ -123,40 +123,45 @@ def sync_tied_weights_gradients(
     parallel_context: ParallelContext,
     grad_accumulator: Optional[GradientAccumulator],
 ):
-    tied_id_to_param = get_tied_id_to_param(
-        parameters=[param for param in module.parameters() if param.requires_grad], root_module=module
-    )
+    # Skip module-tree traversal and debug string formatting when no tied param needs a collective.
+    params_to_sync = [
+        param
+        for param in module.parameters()
+        if param.requires_grad and param.is_tied and param.get_tied_info().reduce_op is not None
+    ]
+    if not params_to_sync:
+        return
+
+    tied_id_to_param = get_tied_id_to_param(parameters=params_to_sync, root_module=module)
 
     # Only first and last rank should print the warning
-    for rank in [0, parallel_context.world_pg.size() - 1]:
-        log_rank(
-            f"[Debug Tied Weights] Syncing the following tied weights: {tied_id_to_param.keys()}",
-            logger=logger,
-            level=logging.DEBUG,
-            group=parallel_context.world_pg,
-            rank=rank,
-        )
+    if logger.isEnabledFor(logging.DEBUG):
+        for rank in [0, parallel_context.world_pg.size() - 1]:
+            log_rank(
+                f"[Debug Tied Weights] Syncing the following tied weights: {tied_id_to_param.keys()}",
+                logger=logger,
+                level=logging.DEBUG,
+                group=parallel_context.world_pg,
+                rank=rank,
+            )
 
     # Group tensors to reduce by process groups
     # Important to use ordered dict in order to be synchronized across all ranks
     group_ranks_and_reduce_op_to_tensors_to_reduce = OrderedDict()
     for (name, group_ranks), tied_param in sorted(tied_id_to_param.items(), key=lambda x: x[0]):
         tied_info = tied_param.get_tied_info()
-        # Some weights don't require any syncing, because they are by design synchronised
-        if tied_info.reduce_op is None:
-            continue
-
         if grad_accumulator is not None:
             tied_grad = grad_accumulator.get_grad_buffer(name=name)
         else:
             tied_grad = tied_param.grad
-        log_rank(
-            f"Syncing tied weights {name} across ranks {group_ranks} ...",
-            logger=logger,
-            level=logging.DEBUG,
-            group=parallel_context.world_ranks_to_pg[group_ranks],
-            rank=0,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            log_rank(
+                f"Syncing tied weights {name} across ranks {group_ranks} ...",
+                logger=logger,
+                level=logging.DEBUG,
+                group=parallel_context.world_ranks_to_pg[group_ranks],
+                rank=0,
+            )
         key = (group_ranks, tied_info.reduce_op)
         if key in group_ranks_and_reduce_op_to_tensors_to_reduce:
             group_ranks_and_reduce_op_to_tensors_to_reduce[(group_ranks, tied_info.reduce_op)].append(tied_grad)
