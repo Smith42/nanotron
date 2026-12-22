@@ -279,7 +279,8 @@ def test_selective_recompute_fused_rmsnorm_and_tied_sync_fast_path(monkeypatch):
     import pytest
     import nanotron.distributed as nt_dist
     from nanotron.config.models_config import MoEConfig, Qwen2Config
-    from nanotron.models.qwen import Qwen2DecoderLayer, _swiglu_impl
+    from nanotron.models import qwen as qwen_mod
+    from nanotron.models.qwen import Qwen2DecoderLayer, Qwen2MLP, _swiglu_impl
     from nanotron.nn import moe as moe_mod
     from nanotron.nn.layer_norm import LlamaRMSNorm, TritonRMSNorm
     from nanotron.parallel.parameters import NanotronParameter
@@ -353,10 +354,50 @@ def test_selective_recompute_fused_rmsnorm_and_tied_sync_fast_path(monkeypatch):
     torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(fast_norm.weight.grad, ref_norm.weight.grad, atol=1e-6, rtol=1e-6)
 
-    # SwiGLU helper matches eager split + silu * up.
+    # SwiGLU helper and Qwen2MLP dispatch: fused only for silu/swish on CUDA, eager on CPU or non-silu.
     merged = torch.randn(4, 128)
     g, u = torch.split(merged, 64, dim=-1)
     assert torch.equal(_swiglu_impl(merged), torch.nn.functional.silu(g) * u)
+
+    mlp_silu = Qwen2MLP(Qwen2Config(hidden_size=32, intermediate_size=64, hidden_act="silu"), p_partial, _FakeTP(), 64)
+    mlp_swish = Qwen2MLP(Qwen2Config(hidden_size=32, intermediate_size=64, hidden_act="swish"), p_partial, _FakeTP(), 64)
+    mlp_gelu = Qwen2MLP(Qwen2Config(hidden_size=32, intermediate_size=64, hidden_act="gelu"), p_partial, _FakeTP(), 64)
+    assert mlp_silu._use_fused_swiglu is True
+    assert mlp_swish._use_fused_swiglu is True
+    assert mlp_gelu._use_fused_swiglu is False
+
+    x_mlp = torch.randn(4, 32)
+    orig_fused_swiglu = qwen_mod._fused_swiglu
+    monkeypatch.setattr(
+        qwen_mod,
+        "_fused_swiglu",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not call _fused_swiglu on CPU or non-silu")),
+    )
+    with torch.no_grad():
+        for mlp in (mlp_silu, mlp_gelu):
+            actual = mlp(x_mlp)["hidden_states"]
+            mg = mlp.gate_up_proj(x_mlp)
+            mg_g, mg_u = torch.split(mg, mg.shape[-1] // 2, dim=-1)
+            expected = mlp.down_proj(mlp.act(mg_g) * mg_u)
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+    if torch.cuda.is_available():
+        fused_calls = []
+
+        def spy_fused(t):
+            fused_calls.append(t.shape)
+            return orig_fused_swiglu(t)
+
+        monkeypatch.setattr(qwen_mod, "_fused_swiglu", spy_fused)
+        x_cuda = x_mlp.cuda()
+        with torch.no_grad():
+            for mlp, expect_fused in ((mlp_silu.cuda(), True), (mlp_gelu.cuda(), False)):
+                fused_calls.clear()
+                actual = mlp(x_cuda)["hidden_states"]
+                assert bool(fused_calls) is expect_fused
+                mg = mlp.gate_up_proj(x_cuda)
+                mg_g, mg_u = torch.split(mg, mg.shape[-1] // 2, dim=-1)
+                expected = mlp.down_proj(mlp.act(mg_g) * mg_u)
+                torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
     # sync_tied_weights_gradients fast-path skips module-tree traversal when reduce_op is None.
     mod = torch.nn.Linear(4, 4, bias=False)
