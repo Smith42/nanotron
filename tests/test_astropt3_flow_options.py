@@ -297,6 +297,9 @@ def test_selective_recompute_fused_rmsnorm_and_tied_sync_fast_path(monkeypatch):
     p_partial = ParallelismArgs(dp=1, pp=1, tp=1, recompute_layer=True, recompute_num_layers=2, recompute_flows=False)
     assert [p_partial.should_recompute_layer(i) for i in range(4)] == [True, True, False, False]
     assert p_partial.should_recompute_flows is False
+    p_zero = ParallelismArgs(dp=1, pp=1, tp=1, recompute_layer=True, recompute_num_layers=0)
+    assert [p_zero.should_recompute_layer(i) for i in range(2)] == [False, False]
+    assert p_zero.should_recompute_flows is True
 
     cfg = AstroPT3Config(
         hidden_size=32,
@@ -388,16 +391,51 @@ def test_selective_recompute_fused_rmsnorm_and_tied_sync_fast_path(monkeypatch):
             return orig_fused_swiglu(t)
 
         monkeypatch.setattr(qwen_mod, "_fused_swiglu", spy_fused)
-        x_cuda = x_mlp.cuda()
-        with torch.no_grad():
-            for mlp, expect_fused in ((mlp_silu.cuda(), True), (mlp_gelu.cuda(), False)):
-                fused_calls.clear()
-                actual = mlp(x_cuda)["hidden_states"]
-                assert bool(fused_calls) is expect_fused
-                mg = mlp.gate_up_proj(x_cuda)
-                mg_g, mg_u = torch.split(mg, mg.shape[-1] // 2, dim=-1)
-                expected = mlp.down_proj(mlp.act(mg_g) * mg_u)
-                torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+        for mlp, expect_fused in ((mlp_silu.cuda(), True), (mlp_gelu.cuda(), False)):
+            fused_calls.clear()
+            x_cuda = x_mlp.cuda().detach().requires_grad_(True)
+            mlp.zero_grad(set_to_none=True)
+            actual = mlp(x_cuda)["hidden_states"]
+            assert bool(fused_calls) is expect_fused
+            actual.square().mean().backward()
+            actual_grads = (x_cuda.grad.clone(), *(p.grad.clone() for p in mlp.parameters()))
+
+            x_ref = x_mlp.cuda().detach().requires_grad_(True)
+            mlp.zero_grad(set_to_none=True)
+            mg = mlp.gate_up_proj(x_ref)
+            mg_g, mg_u = torch.split(mg, mg.shape[-1] // 2, dim=-1)
+            expected = mlp.down_proj(mlp.act(mg_g) * mg_u)
+            expected.square().mean().backward()
+            ref_grads = (x_ref.grad, *(p.grad for p in mlp.parameters()))
+
+            torch.testing.assert_close(actual.detach(), expected.detach(), atol=1e-5, rtol=1e-5)
+            for got, want in zip(actual_grads, ref_grads, strict=True):
+                torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+        # Checkpointed Qwen2DecoderLayer recomputes compiled SwiGLU on the autograd thread and matches eager.
+        rec_layer = Qwen2DecoderLayer(cfg, p_partial, _FakeTP(), _FakeTP(), layer_idx=0).cuda().bfloat16()
+        eager_layer = Qwen2DecoderLayer(cfg, p_zero, _FakeTP(), _FakeTP(), layer_idx=0).cuda().bfloat16()
+        eager_layer.load_state_dict(rec_layer.state_dict())
+        pos_ids = torch.arange(4, device="cuda").unsqueeze(0)
+        cu = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
+        h_rec = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        h_eager = h_rec.detach().clone().requires_grad_(True)
+
+        fused_calls.clear()
+        y_rec = rec_layer(h_rec, pos_ids, cu)["hidden_states"]
+        y_rec.square().mean().backward()
+        assert len(fused_calls) == 2
+
+        fused_calls.clear()
+        y_eager = eager_layer(h_eager, pos_ids, cu)["hidden_states"]
+        y_eager.square().mean().backward()
+        assert len(fused_calls) == 1
+
+        torch.testing.assert_close(y_rec.detach(), y_eager.detach(), atol=0, rtol=0)
+        torch.testing.assert_close(h_rec.grad, h_eager.grad, atol=1e-5, rtol=1e-5)
+        for p_rec, p_eager in zip(rec_layer.parameters(), eager_layer.parameters(), strict=True):
+            assert p_rec.grad is not None and p_eager.grad is not None
+            torch.testing.assert_close(p_rec.grad, p_eager.grad, atol=1e-5, rtol=1e-5)
 
     # sync_tied_weights_gradients fast-path skips module-tree traversal when reduce_op is None.
     mod = torch.nn.Linear(4, 4, bias=False)
