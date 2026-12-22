@@ -186,38 +186,40 @@ class AstroPT3ModalityHead(nn.Module):
         plan = self.modality_plan
         if not plan.names:
             return {}
-        if modality_indices is not None:
-            # Every modality token is preceded by <|begin_m|> or a prior patch in the same row, so flat idx - 1 == left_shift_mask.
-            pred_indices = {name: modality_indices[name] - 1 for name in plan.names}
-        elif modality_masks is not None:
-            from astropt3.modalities import left_shift_mask
-
-            pred_indices = {
-                name: left_shift_mask(modality_masks[name]).reshape(-1).nonzero(as_tuple=True)[0]
-                for name in plan.names
-            }
-        else:
-            raise ValueError("AstroPT3ModalityHead requires modality_indices or modality_masks")
-
         ordered_names = [
             *(name for members in plan.group_members.values() for name in members),
             *plan.standalone_names,
         ]
+        if modality_indices is not None:
+            # Every modality token is preceded by <|begin_m|> or a prior patch in the same row, so flat idx - 1 == left_shift_mask.
+            per_mod = [modality_indices[name] for name in ordered_names]
+            all_pred_idx = torch.cat(per_mod, dim=0) - 1
+        elif modality_masks is not None:
+            from astropt3.modalities import left_shift_mask
+
+            per_mod = [
+                left_shift_mask(modality_masks[name]).reshape(-1).nonzero(as_tuple=True)[0]
+                for name in ordered_names
+            ]
+            all_pred_idx = torch.cat(per_mod, dim=0)
+        else:
+            raise ValueError("AstroPT3ModalityHead requires modality_indices or modality_masks")
+
         # Single gather across all disjoint modalities -> single index_add scatter in backward.
-        all_pred_idx = torch.cat([pred_indices[name] for name in ordered_names], dim=0)
+        lengths = {name: idx.shape[0] for name, idx in zip(ordered_names, per_mod, strict=True)}
         gathered = hidden_states.index_select(0, all_pred_idx)
 
         out = {}
         offset = 0
         for group, members in plan.group_members.items():
-            group_lengths = [pred_indices[name].shape[0] for name in members]
+            group_lengths = [lengths[name] for name in members]
             group_total = sum(group_lengths)
             preds = self.decoders[group](gathered[offset : offset + group_total]).split(group_lengths)
             for name, pred in zip(members, preds, strict=True):
                 out[f"{name}_pred"] = pred
             offset += group_total
         for name in plan.standalone_names:
-            length = pred_indices[name].shape[0]
+            length = lengths[name]
             out[f"{name}_pred"] = self.decoders[name](gathered[offset : offset + length])
             offset += length
         return out
