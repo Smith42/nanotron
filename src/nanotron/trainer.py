@@ -137,6 +137,8 @@ def get_size(bytes):
 
 
 class DistributedTrainer:
+    _MAX_CONSECUTIVE_NONFINITE_STEPS = 5
+
     def __init__(
         self,
         config_or_config_file: Union[Config, str],
@@ -311,6 +313,7 @@ class DistributedTrainer:
             self.config.tokens.sequence_length
         )  # Global sequence length not divided by context parallel size
         self.iteration_step = self.metadata.last_train_step
+        self._consecutive_nonfinite_steps = 0
         self.limit_val_batches = self.config.tokens.limit_val_batches
         self.current_dataloader: Optional[DataLoader] = None  # used for the current training stage
         self.current_base_dl: Optional[DataLoader] = None  # used for the current training stage
@@ -883,14 +886,53 @@ class DistributedTrainer:
         # get_tbi_logs in a non-blocking way since we don't need to wait for it
         tbi_logs = self.unwrapped_model.get_tbi_logs(non_blocking=True)
 
+        # Skip optimizer update if any rank produced non-finite grads/loss so weights stay clean.
+        ref = self.grad_norm_unclipped if self.config.optimizer.clip_grad is not None else loss_avg
+        if ref is loss_avg and handle is not None:
+            handle.wait()
+            handle = None
+        if ref is not None:
+            is_finite = torch.isfinite(ref).to(dtype=torch.int32)
+        else:
+            is_finite = torch.ones((), dtype=torch.int32, device=next(self.unwrapped_model.parameters()).device)
+        if self.parallel_context.world_pg.size() > 1:
+            dist.all_reduce(is_finite, group=self.parallel_context.world_pg, op=dist.ReduceOp.MIN)
+        step_is_finite = bool(is_finite.item())
+
         # Apply gradient
         nanotron_timer("optimizer_step", "cuda").start()
-        self.optimizer.step()
-        self.optimizer.zero_grad()
-        nanotron_timer("optimizer_step", "cuda").end()
+        if step_is_finite:
+            self._consecutive_nonfinite_steps = 0
+            self.optimizer.step()
+            self.optimizer.zero_grad()
+            nanotron_timer("optimizer_step", "cuda").end()
 
-        # Update the learning rate
-        self.lr_scheduler.step()
+            # Update the learning rate
+            self.lr_scheduler.step()
+        else:
+            self.optimizer.zero_grad()
+            nanotron_timer("optimizer_step", "cuda").end()
+            if handle is not None:
+                handle.wait()
+                handle = None
+            self._consecutive_nonfinite_steps = getattr(self, "_consecutive_nonfinite_steps", 0) + 1
+            grad_norm_val = (
+                self.grad_norm_unclipped.item() if self.config.optimizer.clip_grad is not None else None
+            )
+            loss_val = loss_avg.item() if loss_avg is not None else None
+            log_rank(
+                f"Skipping optimizer step at iteration {self.iteration_step}: non-finite gradient/loss "
+                f"(grad_norm={grad_norm_val}, loss={loss_val}; "
+                f"consecutive={self._consecutive_nonfinite_steps}/{self._MAX_CONSECUTIVE_NONFINITE_STEPS})",
+                logger=logger,
+                level=logging.WARNING,
+                rank=0,
+            )
+            if self._consecutive_nonfinite_steps >= self._MAX_CONSECUTIVE_NONFINITE_STEPS:
+                raise RuntimeError(
+                    f"Aborting training at iteration {self.iteration_step}: "
+                    f"{self._consecutive_nonfinite_steps} consecutive non-finite optimizer steps"
+                )
 
         after_optim_step_sanity_checks(self.config, self.parallel_context, self.unwrapped_model, self.grad_accumulator)
 
